@@ -153,6 +153,13 @@ define_class!(
 
         #[unsafe(method(onToggleLaunchAtLogin:))]
         fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
+            if launch_agent::is_managed_by_homebrew() {
+                log::info(
+                    "Launch at Login is managed by Homebrew (use `brew services stop chordis-bridge` to disable)",
+                );
+                self.ivars().state.borrow().refresh_ui(self);
+                return;
+            }
             if launch_agent::is_installed() {
                 match launch_agent::uninstall() {
                     Ok(()) => log::info("disabled Launch at Login"),
@@ -450,14 +457,20 @@ fn update_status_item(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    let launch_item = action_item(
-        mtm,
-        "Launch at Login",
-        sel!(onToggleLaunchAtLogin:),
-        target,
-    );
-    launch_item.setState(if launch_agent::is_installed() { 1 } else { 0 });
-    menu.addItem(&launch_item);
+    if launch_agent::is_managed_by_homebrew() {
+        let launch_item = disabled_item(mtm, "Launch at Login (brew services)");
+        launch_item.setState(1);
+        menu.addItem(&launch_item);
+    } else {
+        let launch_item = action_item(
+            mtm,
+            "Launch at Login",
+            sel!(onToggleLaunchAtLogin:),
+            target,
+        );
+        launch_item.setState(if launch_agent::is_installed() { 1 } else { 0 });
+        menu.addItem(&launch_item);
+    }
 
     menu.addItem(&action_item(
         mtm,

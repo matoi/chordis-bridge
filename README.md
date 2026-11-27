@@ -27,7 +27,36 @@ chordis-bridge/
     └── uninstall-launchagent.sh   Stop and remove LaunchAgent (optionally remove binary)
 ```
 
-## Build & Run (macOS)
+## Install via Homebrew (macOS, Recommended)
+
+```bash
+brew install matoi/tap/chordis-bridge
+```
+
+Start as a login background service (shows the menu bar icon and starts automatically at login):
+
+```bash
+brew services start chordis-bridge
+```
+
+Useful commands:
+
+```bash
+# Check service status / restart / stop
+brew services list
+brew services restart chordis-bridge
+brew services stop chordis-bridge
+
+# Tail logs
+tail -f "$(brew --prefix)/var/log/chordis-bridge.log"
+
+# Upgrade
+brew upgrade chordis-bridge && brew services restart chordis-bridge
+```
+
+> **Migrating from `scripts/install-launchagent.sh`**: Stop and remove the manual LaunchAgent first (`./scripts/uninstall-launchagent.sh --remove-bin`) before running `brew services start chordis-bridge`.
+
+## Build & Run from Source (macOS)
 
 ```bash
 # Run unit tests (protocol + core + app)
@@ -54,6 +83,7 @@ cargo build --release
 | `--config <PATH>` | Custom config file path (default: `~/.config/chordis-bridge/config.toml`) |
 | `--log-file <PATH>` | Write timestamped logs (`YYYY-MM-DD HH:MM:SS.mmm`) to `PATH` with automatic rotation |
 | `--log-max-bytes <N>` | Rotate log file after `N` bytes (default: `1048576` = 1 MiB, keeps 1 backup `.1`) |
+| `--version`, `-V` | Show version information |
 
 > **Single-instance guard**: `chordis-bridge` holds an advisory `flock` lock (`~/Library/Caches/chordis-bridge/chordis-bridge.lock`). Starting a second instance while one is already running exits cleanly with an error message showing the active PID.
 

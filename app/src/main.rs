@@ -55,6 +55,10 @@ fn parse_args() -> Result<CliOptions, String> {
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --log-max-bytes value: {value}"))?;
             }
+            "--version" | "-V" => {
+                println!("chordis-bridge {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
             "--help" | "-h" => {
                 println!(
                     "chordis-bridge {} — Host OS IME sync for zmk-chord-input-system (Chordis)\n\
@@ -70,6 +74,7 @@ fn parse_args() -> Result<CliOptions, String> {
                      \t--config <PATH>         Path to config.toml (default: ~/.config/chordis-bridge/config.toml)\n\
                      \t--log-file <PATH>       Write timestamped logs to PATH with automatic rotation\n\
                      \t--log-max-bytes <N>     Rotate log file after N bytes (default: 1048576 = 1 MiB, keeps .1)\n\
+                     \t--version, -V           Show version information\n\
                      \t--help, -h              Show this help message",
                     env!("CARGO_PKG_VERSION")
                 );
