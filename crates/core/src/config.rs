@@ -70,11 +70,7 @@ impl Config {
         }
         let body = toml::to_string_pretty(self)
             .map_err(|err| format!("failed to serialize config: {err}"))?;
-        let content = format!(
-            "# chordis-bridge configuration\n\
-             # `disable_chord_layer` is updated automatically when toggled from the menu bar.\n\n\
-             {body}"
-        );
+        let content = format!("# chordis-bridge configuration\n\n{body}");
         fs::write(path, content)
             .map_err(|err| format!("failed to write {}: {err}", path.display()))
     }
@@ -88,8 +84,9 @@ impl Config {
         r#"# chordis-bridge configuration
 #
 # Set `disable_chord_layer = true` to start with Chord Input layer suppressed
-# (always sends OFF so you can type in the default QWERTY/Romaji layout).
-# You can also toggle this anytime from the menu bar checkbox.
+# (default layout mode while keeping host IME sync running).
+# Toggling "Disable Chord Input Layer" in the menu bar overrides this for the
+# current session only without modifying this file.
 disable_chord_layer = false
 
 # Use the menu bar item "Copy Current Input Source ID" to inspect the exact

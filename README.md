@@ -94,7 +94,7 @@ cargo build --release
 Run `scripts/install-launchagent.sh` to build the release binary, install it to `~/.local/bin/chordis-bridge`, register `~/Library/LaunchAgents/com.matoi.chordis-bridge.plist`, and start it immediately under `launchd`:
 
 ```bash
-# Recommended: follow ~/.config/chordis-bridge/config.toml (menu bar checkbox auto-saves startup mode)
+# Recommended: follow ~/.config/chordis-bridge/config.toml at startup
 ./scripts/install-launchagent.sh
 
 # Optional: pin startup mode explicitly in the LaunchAgent plist
@@ -108,7 +108,7 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 ### Everyday Control & Troubleshooting
 
 - **Toggle auto-start**: Use **Launch at Login** in the menu bar, or toggle **chordis-bridge** under **System Settings → General → Login Items & Extensions → Allow in the Background**.
-- **Switch startup layout mode**: Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar immediately applies to connected keyboards and saves `disable_chord_layer` to `~/.config/chordis-bridge/config.toml` so future logins start in that mode automatically.
+- **Switch layout mode**: Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar immediately applies to connected keyboards for the current session without modifying `~/.config/chordis-bridge/config.toml`. To change the startup default, edit `disable_chord_layer` in `config.toml` (and choose **Reload Config** if needed).
 - **Quit & Restart**: Choosing **Quit chordis-bridge** exits cleanly (`SuccessfulExit = false` prevents `launchd` from respawning after an intentional quit, while still respawning on crashes). To restart under `launchd`, run:
   ```bash
   launchctl kickstart -k "gui/$(id -u)/com.matoi.chordis-bridge"

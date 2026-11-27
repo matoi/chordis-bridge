@@ -84,12 +84,6 @@ impl BridgeRuntime {
             "chord input layer {}",
             if next { "disabled (default layout)" } else { "enabled" }
         ));
-        self.config.disable_chord_layer = next;
-        if let Some(path) = &self.config_path {
-            if let Err(err) = self.config.save(path) {
-                log::info(&err);
-            }
-        }
         let actions = self.coordinator.set_chord_layer_disabled(next, now);
         self.dispatch(actions, transport);
     }
@@ -209,5 +203,46 @@ impl BridgeRuntime {
 
     fn log(&self, msg: &str) {
         log::debug(msg);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use chordis_bridge_core::DeviceId;
+    use chordis_bridge_protocol::REPORT_SIZE;
+
+    use super::*;
+
+    struct NoopTransport;
+
+    impl HidTransport for NoopTransport {
+        fn send_report(
+            &self,
+            _device_id: DeviceId,
+            _report: &[u8; REPORT_SIZE],
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn toggle_chord_layer_does_not_overwrite_config_file() {
+        let path = std::env::temp_dir().join(format!(
+            "chordis-bridge-runtime-test-{}.toml",
+            std::process::id()
+        ));
+        let original = "# user comment\ndisable_chord_layer = false\n";
+        fs::write(&path, original).expect("write test config");
+
+        let mut runtime = BridgeRuntime::new(Some(path.clone()), None);
+        assert!(!runtime.status().chord_layer_disabled);
+
+        runtime.toggle_chord_layer_disabled(&NoopTransport);
+        assert!(runtime.status().chord_layer_disabled);
+        assert_eq!(fs::read_to_string(&path).expect("read config"), original);
+
+        let _ = fs::remove_file(&path);
     }
 }
