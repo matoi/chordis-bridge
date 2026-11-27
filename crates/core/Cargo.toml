@@ -1,0 +1,11 @@
+[package]
+name = "chordis-bridge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Transport-agnostic session coordinator, macOS IME classifier, and configuration for chordis-bridge"
+
+[dependencies]
+chordis-bridge-protocol = { path = "../protocol" }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

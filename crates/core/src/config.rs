@@ -1,0 +1,103 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// User configuration loaded from `~/.config/chordis-bridge/config.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub input_sources: InputSourceConfig,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSourceConfig {
+    /// Explicit per-Input-Source-ID overrides (`true` = Chord Input ON, `false` = OFF).
+    #[serde(default)]
+    pub overrides: BTreeMap<String, bool>,
+}
+
+impl Config {
+    /// Resolve the default configuration file path:
+    /// `$XDG_CONFIG_HOME/chordis-bridge/config.toml` or `$HOME/.config/chordis-bridge/config.toml`.
+    pub fn default_path() -> Option<PathBuf> {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return Some(PathBuf::from(xdg).join("chordis-bridge").join("config.toml"));
+            }
+        }
+        std::env::var_os("HOME").map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("chordis-bridge")
+                .join("config.toml")
+        })
+    }
+
+    /// Load configuration from `path`. Missing files yield `Config::default()`.
+    pub fn load_or_default(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content)
+                .map_err(|err| format!("failed to parse {}: {err}", path.display())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(format!("failed to read {}: {err}", path.display())),
+        }
+    }
+
+    /// Ensure a template config file exists at `path` (does not overwrite existing files).
+    pub fn ensure_template_exists(path: &Path) -> io::Result<()> {
+        if path.exists() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, Self::default_template_toml())
+    }
+
+    /// Look up an explicit override for the given Input Source ID.
+    pub fn override_for(&self, input_source_id: &str) -> Option<bool> {
+        self.input_sources.overrides.get(input_source_id).copied()
+    }
+
+    pub fn default_template_toml() -> &'static str {
+        r#"# chordis-bridge configuration
+#
+# Use the menu bar item "Copy Current Input Source ID" to inspect the exact
+# macOS Input Source ID for third-party IMEs (Google Japanese Input, azooKey,
+# Kawasemi, ATOK, etc.) and override whether Chord Input layer should be ON
+# (true) or OFF (false).
+
+[input_sources.overrides]
+# "com.google.inputmethod.Japanese.base" = true
+# "com.google.inputmethod.Japanese.Roman" = false
+# "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese" = true
+"#
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_overrides_toml() {
+        let raw = r#"
+[input_sources.overrides]
+"com.example.CustomKana" = true
+"com.example.CustomAscii" = false
+"#;
+        let cfg: Config = toml::from_str(raw).expect("valid config");
+        assert_eq!(cfg.override_for("com.example.CustomKana"), Some(true));
+        assert_eq!(cfg.override_for("com.example.CustomAscii"), Some(false));
+        assert_eq!(cfg.override_for("com.example.Unknown"), None);
+    }
+
+    #[test]
+    fn template_toml_parses_cleanly() {
+        let cfg: Config = toml::from_str(Config::default_template_toml()).expect("valid template");
+        assert!(cfg.input_sources.overrides.is_empty());
+    }
+}

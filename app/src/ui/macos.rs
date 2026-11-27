@@ -1,0 +1,493 @@
+use std::cell::RefCell;
+use std::process::Command as ProcessCommand;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chordis_bridge_core::{BridgeStatus, Config, SessionPhase};
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSPasteboard,
+    NSPasteboardTypeString, NSStatusBar, NSStatusItem, NSVariableStatusItemLength, NSWorkspace,
+    NSWorkspaceDidActivateApplicationNotification, NSWorkspaceDidWakeNotification,
+};
+use objc2_foundation::{NSNotification, NSObject, NSString, NSTimer};
+
+use crate::ime::macos::{current_input_source, DistributedImeObserver};
+use crate::ime::ImeTrigger;
+use crate::runtime::BridgeRuntime;
+use crate::transport::macos::MacosHidTransport;
+use crate::transport::HidEvent;
+use crate::CliOptions;
+
+static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
+
+const SIGINT: i32 = 2;
+const SIGTERM: i32 = 15;
+
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+extern "C" fn handle_exit_signal(_sig: i32) {
+    SIGNAL_STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        signal(SIGINT, handle_exit_signal);
+        signal(SIGTERM, handle_exit_signal);
+    }
+}
+
+struct AppState {
+    runtime: BridgeRuntime,
+    transport: Option<MacosHidTransport>,
+    status_item: Option<Retained<NSStatusItem>>,
+    mtm: MainThreadMarker,
+}
+
+impl AppState {
+    fn refresh_ui(&self, target: &BridgeTarget) {
+        let Some(status_item) = &self.status_item else {
+            return;
+        };
+        let status = self.runtime.status();
+        update_status_item(self.mtm, status_item, target, &status);
+    }
+}
+
+struct BridgeTargetIvars {
+    state: Rc<RefCell<AppState>>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = BridgeTargetIvars]
+    struct BridgeTarget;
+
+    impl BridgeTarget {
+        #[unsafe(method(onAppActivated:))]
+        fn on_app_activated(&self, _notification: &NSNotification) {
+            self.handle_ime_trigger(ImeTrigger::ForceResync("app-activated"));
+        }
+
+        #[unsafe(method(onSystemWake:))]
+        fn on_system_wake(&self, _notification: &NSNotification) {
+            self.handle_ime_trigger(ImeTrigger::ForceResync("system-wake"));
+        }
+
+        #[unsafe(method(onTick:))]
+        fn on_tick(&self, _timer: &NSTimer) {
+            if SIGNAL_STOP.load(Ordering::SeqCst) {
+                self.perform_quit();
+                return;
+            }
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                let AppState {
+                    runtime, transport, ..
+                } = &mut *state;
+                if let Some(transport) = transport.as_ref() {
+                    runtime.tick(transport);
+                }
+            }
+            self.ivars().state.borrow().refresh_ui(self);
+        }
+
+        #[unsafe(method(onSyncNow:))]
+        fn on_sync_now(&self, _sender: Option<&AnyObject>) {
+            self.handle_ime_trigger(ImeTrigger::ForceResync("manual"));
+        }
+
+        #[unsafe(method(onTogglePause:))]
+        fn on_toggle_pause(&self, _sender: Option<&AnyObject>) {
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                let AppState {
+                    runtime, transport, ..
+                } = &mut *state;
+                if let Some(transport) = transport.as_ref() {
+                    runtime.toggle_pause(transport);
+                }
+            }
+            self.ivars().state.borrow().refresh_ui(self);
+        }
+
+        #[unsafe(method(onCopyInputSourceId:))]
+        fn on_copy_input_source_id(&self, _sender: Option<&AnyObject>) {
+            let id = {
+                let state = self.ivars().state.borrow();
+                current_input_source(state.runtime.config())
+                    .map(|s| s.id)
+                    .or_else(|| state.runtime.status().current_ime.map(|s| s.id))
+            };
+            if let Some(id) = id {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                pasteboard.clearContents();
+                let ns_str = NSString::from_str(&id);
+                unsafe {
+                    pasteboard.setString_forType(&ns_str, NSPasteboardTypeString);
+                }
+                eprintln!("chordis-bridge: copied Input Source ID to clipboard: {id}");
+            }
+        }
+
+        #[unsafe(method(onOpenConfig:))]
+        fn on_open_config(&self, _sender: Option<&AnyObject>) {
+            let path = self.ivars().state.borrow().runtime.config_path().cloned();
+            if let Some(path) = path {
+                if let Err(err) = Config::ensure_template_exists(&path) {
+                    eprintln!("chordis-bridge: failed to create config file: {err}");
+                    return;
+                }
+                let _ = ProcessCommand::new("/usr/bin/open").arg(&path).spawn();
+            }
+        }
+
+        #[unsafe(method(onReloadConfig:))]
+        fn on_reload_config(&self, _sender: Option<&AnyObject>) {
+            self.ivars().state.borrow_mut().runtime.reload_config();
+            self.handle_ime_trigger(ImeTrigger::ForceResync("config-reload"));
+        }
+
+        #[unsafe(method(onQuit:))]
+        fn on_quit(&self, _sender: Option<&AnyObject>) {
+            self.perform_quit();
+        }
+    }
+);
+
+impl BridgeTarget {
+    fn new(mtm: MainThreadMarker, state: Rc<RefCell<AppState>>) -> Retained<Self> {
+        let this = mtm.alloc::<Self>().set_ivars(BridgeTargetIvars { state });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn handle_ime_trigger(&self, trigger: ImeTrigger) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            let AppState {
+                runtime, transport, ..
+            } = &mut *state;
+            if let Some(snapshot) = current_input_source(runtime.config()) {
+                if let Some(transport) = transport.as_ref() {
+                    runtime.handle_ime(trigger, snapshot, transport);
+                }
+            }
+        }
+        self.ivars().state.borrow().refresh_ui(self);
+    }
+
+    fn handle_hid_event(&self, event: HidEvent) {
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            let AppState {
+                runtime, transport, ..
+            } = &mut *state;
+            if let Some(transport) = transport.as_ref() {
+                runtime.handle_hid(event, transport);
+            }
+        }
+        self.ivars().state.borrow().refresh_ui(self);
+    }
+
+    fn perform_quit(&self) {
+        let mtm = {
+            let mut state = self.ivars().state.borrow_mut();
+            let AppState {
+                runtime,
+                transport,
+                mtm,
+                ..
+            } = &mut *state;
+            if let Some(transport) = transport.as_ref() {
+                runtime.shutdown(transport);
+            }
+            // Drop transport cleanly before terminating.
+            *transport = None;
+            *mtm
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        app.terminate(None);
+    }
+}
+
+pub fn run(opts: CliOptions) -> Result<(), String> {
+    install_signal_handlers();
+
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| "chordis-bridge must run on the main thread".to_string())?;
+
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(if opts.headless {
+        NSApplicationActivationPolicy::Prohibited
+    } else {
+        NSApplicationActivationPolicy::Accessory
+    });
+
+    let mut runtime = BridgeRuntime::new(opts.config_path, opts.debug || opts.headless);
+    if let Some(initial) = current_input_source(runtime.config()) {
+        runtime.set_initial_ime(initial);
+    }
+
+    let status_item = if opts.headless {
+        None
+    } else {
+        let bar = NSStatusBar::systemStatusBar();
+        Some(bar.statusItemWithLength(NSVariableStatusItemLength))
+    };
+
+    let state = Rc::new(RefCell::new(AppState {
+        runtime,
+        transport: None,
+        status_item,
+        mtm,
+    }));
+
+    let target = BridgeTarget::new(mtm, Rc::clone(&state));
+
+    // Start IOKit.hid manager on main CFRunLoop.
+    let target_for_hid = target.clone();
+    let transport = MacosHidTransport::start(move |event| {
+        target_for_hid.handle_hid_event(event);
+    })?;
+
+    {
+        let mut st = state.borrow_mut();
+        st.transport = Some(transport);
+        st.refresh_ui(&target);
+    }
+
+    // Start TIS + screen-unlock distributed notification observer on main CFRunLoop.
+    let target_for_ime = target.clone();
+    let _distributed_observer = DistributedImeObserver::start(move |trigger| {
+        target_for_ime.handle_ime_trigger(trigger);
+    });
+
+    // Observe NSWorkspace app activation & wake notifications on main thread.
+    let workspace = NSWorkspace::sharedWorkspace();
+    let ws_center = workspace.notificationCenter();
+    unsafe {
+        ws_center.addObserver_selector_name_object(
+            &target,
+            sel!(onAppActivated:),
+            Some(NSWorkspaceDidActivateApplicationNotification),
+            None,
+        );
+        ws_center.addObserver_selector_name_object(
+            &target,
+            sel!(onSystemWake:),
+            Some(NSWorkspaceDidWakeNotification),
+            None,
+        );
+    }
+
+    // 250ms periodic timer driving ACK timeouts, BLE initial retries, and signal exit checks.
+    let _timer = unsafe {
+        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+            0.25,
+            &target,
+            sel!(onTick:),
+            None,
+            true,
+        )
+    };
+
+    if opts.headless {
+        eprintln!("chordis-bridge: running in headless mode (press Ctrl-C to stop)");
+    }
+
+    app.run();
+    Ok(())
+}
+
+fn update_status_item(
+    mtm: MainThreadMarker,
+    status_item: &NSStatusItem,
+    target: &BridgeTarget,
+    status: &BridgeStatus,
+) {
+    let any_mismatch = status
+        .sessions
+        .iter()
+        .any(|s| matches!(s.phase, SessionPhase::VersionMismatch { .. }));
+    let ready_count = status
+        .sessions
+        .iter()
+        .filter(|s| s.phase == SessionPhase::Ready)
+        .count();
+
+    let title = if status.paused {
+        "C⏸"
+    } else if any_mismatch {
+        "C!"
+    } else if ready_count == 0 {
+        "C·"
+    } else if status.current_ime.as_ref().is_some_and(|i| i.chord_on) {
+        "Cあ"
+    } else {
+        "CA"
+    };
+
+    if let Some(button) = status_item.button(mtm) {
+        button.setTitle(&NSString::from_str(title));
+    }
+
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+
+    // IME status section
+    let ime_label = match &status.current_ime {
+        Some(ime) => {
+            let mode = if ime.chord_on { "ON (かな)" } else { "OFF (ASCII)" };
+            match &ime.localized_name {
+                Some(loc) if !loc.is_empty() => format!("IME: {mode} — {loc}"),
+                _ => format!("IME: {mode}"),
+            }
+        }
+        None => "IME: (unknown)".to_string(),
+    };
+    menu.addItem(&disabled_item(mtm, &ime_label));
+
+    if let Some(ime) = &status.current_ime {
+        menu.addItem(&disabled_item(mtm, &format!("ID: {}", ime.id)));
+    }
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Connected keyboards section
+    menu.addItem(&disabled_item(
+        mtm,
+        &format!("Keyboards ({ready_count}/{})", status.sessions.len()),
+    ));
+    if status.sessions.is_empty() {
+        menu.addItem(&disabled_item(mtm, "  (No Chordis keyboards detected)"));
+    } else {
+        for session in &status.sessions {
+            let line = format_session_line(session);
+            menu.addItem(&disabled_item(mtm, &line));
+        }
+    }
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Actions
+    menu.addItem(&action_item(mtm, "Sync Now", sel!(onSyncNow:), target));
+    let pause_title = if status.paused {
+        "Resume Sync"
+    } else {
+        "Pause Sync"
+    };
+    menu.addItem(&action_item(
+        mtm,
+        pause_title,
+        sel!(onTogglePause:),
+        target,
+    ));
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    menu.addItem(&action_item(
+        mtm,
+        "Copy Current Input Source ID",
+        sel!(onCopyInputSourceId:),
+        target,
+    ));
+    menu.addItem(&action_item(
+        mtm,
+        "Open Config File...",
+        sel!(onOpenConfig:),
+        target,
+    ));
+    menu.addItem(&action_item(
+        mtm,
+        "Reload Config",
+        sel!(onReloadConfig:),
+        target,
+    ));
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    menu.addItem(&action_item(
+        mtm,
+        "Quit chordis-bridge",
+        sel!(onQuit:),
+        target,
+    ));
+
+    status_item.setMenu(Some(&menu));
+}
+
+fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
+    let base = format!("{} [{}]", session.info.name, session.info.transport);
+    match session.phase {
+        SessionPhase::Ready => {
+            if let Some(ack) = session.last_ack {
+                let state = if ack.state_on { "ON" } else { "OFF" };
+                let mut extras = Vec::new();
+                if !ack.flags.me {
+                    extras.push("inactive");
+                }
+                if ack.flags.pt_word {
+                    extras.push("pt_word");
+                }
+                if ack.flags.pending_off {
+                    extras.push("pending_off");
+                }
+                if extras.is_empty() {
+                    format!("  ● {base} — {} · {state}", ack.sender)
+                } else {
+                    format!(
+                        "  ● {base} — {} · {state} ({})",
+                        ack.sender,
+                        extras.join(", ")
+                    )
+                }
+            } else {
+                format!("  ● {base} — ready")
+            }
+        }
+        SessionPhase::Probing => format!("  ◌ {base} — connecting..."),
+        SessionPhase::Paused => format!("  ⏸ {base} — paused"),
+        SessionPhase::VersionMismatch { firmware_version } => {
+            format!("  ⚠ {base} — protocol version mismatch (fw v{firmware_version})")
+        }
+    }
+}
+
+fn disabled_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(title),
+            None,
+            &NSString::from_str(""),
+        )
+    };
+    item.setEnabled(false);
+    item
+}
+
+fn action_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    action: objc2::runtime::Sel,
+    target: &BridgeTarget,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(title),
+            Some(action),
+            &NSString::from_str(""),
+        )
+    };
+    unsafe {
+        item.setTarget(Some(target));
+    }
+    item.setEnabled(true);
+    item
+}

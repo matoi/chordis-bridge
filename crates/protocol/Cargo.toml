@@ -1,0 +1,8 @@
+[package]
+name = "chordis-bridge-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "8-byte vendor Raw HID protocol for zmk-chord-input-system (Chordis) host IME sync"
+
+[dependencies]

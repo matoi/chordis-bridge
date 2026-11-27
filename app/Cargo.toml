@@ -1,0 +1,33 @@
+[package]
+name = "chordis-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Host OS IME synchronization helper for zmk-chord-input-system (Chordis)"
+
+[dependencies]
+chordis-bridge-core = { path = "../crates/core" }
+chordis-bridge-protocol = { path = "../crates/protocol" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSNotification",
+    "NSObject",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPasteboard",
+    "NSRunningApplication",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSWorkspace",
+] }
