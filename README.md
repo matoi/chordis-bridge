@@ -6,8 +6,8 @@ Monitors host OS IME state and notifies Chordis ZMK keyboards over a vendor-defi
 
 ## Requirements
 
-- macOS 13+ (recommended for **System Settings → Login Items** toggle)
-- Rust toolchain (`cargo` / `rustc`) for local builds
+- **Runtime**: macOS 13+ (recommended for **System Settings → Login Items** toggle). No external runtime (such as Rust or Homebrew libraries) is required — the built binary links only against built-in macOS system frameworks.
+- **Build from source**: Rust toolchain (`cargo` / `rustc`).
 
 ## Architecture
 
