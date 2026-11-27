@@ -4,23 +4,33 @@ Host OS IME synchronization helper for [zmk-chord-input-system](https://github.c
 
 Monitors host OS IME state and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the unidirectional S2 protocol.
 
+## Requirements
+
+- macOS 13+ (recommended for **System Settings → Login Items** toggle)
+- Rust toolchain (`cargo` / `rustc`) for local builds
+
 ## Architecture
 
 ```text
 chordis-bridge/
 ├── crates/
-│   ├── protocol/    8-byte binary protocol encode/decode & constants (zero dependencies)
-│   └── core/        Multi-keyboard session coordinator, coalescing, macOS IME classifier, TOML config
-└── app/
-    ├── transport/   OS HID adapter (macOS: IOKit.hid / IOHIDManager on main CFRunLoop)
-    ├── ime/         OS IME observer (macOS: Carbon TIS + distributed notifications + NSWorkspace)
-    └── ui/          Menu bar / tray app (macOS: native NSStatusBar + --headless mode)
+│   ├── protocol/      8-byte binary protocol encode/decode & constants (zero dependencies)
+│   └── core/          Multi-keyboard session coordinator, coalescing, macOS IME classifier, TOML config
+├── app/
+│   └── src/
+│       ├── transport/     OS HID adapter (macOS: IOKit.hid / IOHIDManager on main CFRunLoop)
+│       ├── ime/           OS IME observer (macOS: Carbon TIS + distributed notifications + NSWorkspace)
+│       ├── launch_agent.rs macOS LaunchAgent plist manager
+│       └── ui/            Menu bar / tray app (macOS: native NSStatusBar + --headless mode)
+└── scripts/
+    ├── install-launchagent.sh     Build, install ~/.local/bin/chordis-bridge, register & start LaunchAgent
+    └── uninstall-launchagent.sh   Stop and remove LaunchAgent (optionally remove binary)
 ```
 
 ## Build & Run (macOS)
 
 ```bash
-# Run unit tests (protocol + core)
+# Run unit tests (protocol + core + app)
 cargo test --workspace
 
 # Build release binary
@@ -29,35 +39,55 @@ cargo build --release
 # Run as macOS menu bar app (no Dock icon)
 ./target/release/chordis-bridge
 
-# Start with Chord Input layer disabled (normal QWERTY/Romaji layout)
-./target/release/chordis-bridge --disable-chord-layer
-
-# Start with Chord Input layer enabled (overrides disable_chord_layer = true in config.toml)
-./target/release/chordis-bridge --enable-chord-layer
-
 # Run in terminal with verbose protocol/IME logging (useful for hardware testing)
 ./target/release/chordis-bridge --headless --debug
 ```
 
+### CLI Options
+
+| Option | Description |
+| --- | --- |
+| `--headless` | Run without menu bar UI (terminal daemon mode) |
+| `--debug`, `-v` | Print verbose protocol and IME events to stderr |
+| `--enable-chord-layer` | Start with Chord Input layer enabled (overrides `config.toml`) |
+| `--disable-chord-layer` | Start with Chord Input layer disabled / default layout (overrides `config.toml`) |
+| `--config <PATH>` | Custom config file path (default: `~/.config/chordis-bridge/config.toml`) |
+
 ## Auto-Start at Login (macOS LaunchAgent)
 
-You can toggle **Launch at Login** directly from the menu bar (which writes/removes `~/Library/LaunchAgents/com.matoi.chordis-bridge.plist` and also appears as a toggle in **System Settings → General → Login Items & Extensions → Allow in the Background**).
+### Install & Start
 
-To install the release binary into `~/.local/bin/chordis-bridge` and start it immediately under `launchd`, run `scripts/install-launchagent.sh`:
+Run `scripts/install-launchagent.sh` to build the release binary, install it to `~/.local/bin/chordis-bridge`, register `~/Library/LaunchAgents/com.matoi.chordis-bridge.plist`, and start it immediately under `launchd`:
 
 ```bash
-# Follow ~/.config/chordis-bridge/config.toml (recommended — menu bar checkbox auto-saves startup state)
+# Recommended: follow ~/.config/chordis-bridge/config.toml (menu bar checkbox auto-saves startup mode)
 ./scripts/install-launchagent.sh
 
-# Or pin startup mode explicitly via CLI flag in the LaunchAgent plist
-./scripts/install-launchagent.sh --enable-chord-layer
+# Optional: pin startup mode explicitly in the LaunchAgent plist
 ./scripts/install-launchagent.sh --disable-chord-layer
+./scripts/install-launchagent.sh --enable-chord-layer
 
-# Uninstall LaunchAgent
-./scripts/uninstall-launchagent.sh
+# Optional: enable verbose logging in ~/Library/Logs/chordis-bridge.log
+./scripts/install-launchagent.sh --debug
 ```
 
-Logs are written to `~/Library/Logs/chordis-bridge.log`. Selecting **Quit chordis-bridge** from the menu bar exits cleanly (`SuccessfulExit = false` prevents launchd from restarting after an intentional quit, while still restarting on unexpected crashes). Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar automatically updates `disable_chord_layer` in `~/.config/chordis-bridge/config.toml`, so your choice persists across logins.
+### Everyday Control & Troubleshooting
+
+- **Toggle auto-start**: Use **Launch at Login** in the menu bar, or toggle **chordis-bridge** under **System Settings → General → Login Items & Extensions → Allow in the Background**.
+- **Switch startup layout mode**: Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar immediately applies to connected keyboards and saves `disable_chord_layer` to `~/.config/chordis-bridge/config.toml` so future logins start in that mode automatically.
+- **Quit & Restart**: Choosing **Quit chordis-bridge** exits cleanly (`SuccessfulExit = false` prevents `launchd` from respawning after an intentional quit, while still respawning on crashes). To restart under `launchd`, run:
+  ```bash
+  launchctl kickstart -k "gui/$(id -u)/com.matoi.chordis-bridge"
+  ```
+- **Logs**:
+  ```bash
+  tail -f ~/Library/Logs/chordis-bridge.log
+  ```
+- **Update binary after `git pull`**: Re-run `./scripts/install-launchagent.sh`.
+- **Uninstall**:
+  ```bash
+  ./scripts/uninstall-launchagent.sh --remove-bin
+  ```
 
 ## Menu Bar Indicators
 
@@ -73,9 +103,7 @@ Logs are written to `~/Library/Logs/chordis-bridge.log`. Selecting **Quit chordi
 
 ## Configuration (`~/.config/chordis-bridge/config.toml`)
 
-Use **Disable Chord Input Layer (Use Default Layout)** in the menu bar to temporarily keep the Chord Input layer OFF (useful when practicing or switching back to normal QWERTY Romaji input), or set `disable_chord_layer = true` as the startup default in `config.toml`.
-
-Use **Copy Current Input Source ID** from the menu bar to inspect the exact macOS Input Source ID (for Google Japanese Input, azooKey, Kawasemi, ATOK, etc.) and override whether Chord Input should be ON (`true`) or OFF (`false`):
+Use **Copy Current Input Source ID** from the menu bar to inspect the exact macOS Input Source ID (for Google Japanese Input, azooKey, Kawasemi, ATOK, etc.) and override whether IME is treated as ON (`true`) or OFF (`false`):
 
 ```toml
 disable_chord_layer = false
@@ -87,5 +115,6 @@ disable_chord_layer = false
 
 ## Firmware Setup Notes
 
-- Enable `chordis-host-sync-hid` snippet (or `CONFIG_ZMK_CHORDIS_HOST_SYNC=y`) and set `chord-input-layer = <...>;` on `&cdis_config` in your ZMK keymap.
-- For already-paired BLE keyboards on macOS, toggle Bluetooth OFF/ON (or re-pair once) after flashing so macOS refreshes the GATT service cache and discovers the second HIDS (`0xFF9C`).
+- **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (or `CONFIG_ZMK_CHORDIS_HOST_SYNC=y`) on the central build and set `chord-input-layer = <...>;` on `&cdis_config`.
+- **Normal-layout keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=n`)**: Enable `chordis-host-sync-hid` without `chord-input-layer` to receive true IME state sync, default-layer `auto-off-keys`, and `zmk_chordis_ime_state_changed` events.
+- **BLE GATT cache on macOS**: For already-paired BLE keyboards, toggle Bluetooth OFF/ON (or re-pair once) after flashing so macOS discovers the second HIDS (`0xFF9C`).
