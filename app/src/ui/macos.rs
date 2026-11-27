@@ -16,6 +16,7 @@ use objc2_foundation::{NSNotification, NSObject, NSString, NSTimer};
 
 use crate::ime::macos::{current_input_source, DistributedImeObserver};
 use crate::ime::ImeTrigger;
+use crate::launch_agent::macos as launch_agent;
 use crate::runtime::BridgeRuntime;
 use crate::transport::macos::MacosHidTransport;
 use crate::transport::HidEvent;
@@ -147,6 +148,25 @@ define_class!(
                 }
                 eprintln!("chordis-bridge: copied Input Source ID to clipboard: {id}");
             }
+        }
+
+        #[unsafe(method(onToggleLaunchAtLogin:))]
+        fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
+            if launch_agent::is_installed() {
+                match launch_agent::uninstall() {
+                    Ok(()) => eprintln!("chordis-bridge: disabled Launch at Login"),
+                    Err(err) => eprintln!("chordis-bridge: {err}"),
+                }
+            } else {
+                match launch_agent::install() {
+                    Ok(path) => eprintln!(
+                        "chordis-bridge: enabled Launch at Login ({})",
+                        path.display()
+                    ),
+                    Err(err) => eprintln!("chordis-bridge: {err}"),
+                }
+            }
+            self.ivars().state.borrow().refresh_ui(self);
         }
 
         #[unsafe(method(onOpenConfig:))]
@@ -432,6 +452,15 @@ fn update_status_item(
     ));
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    let launch_item = action_item(
+        mtm,
+        "Launch at Login",
+        sel!(onToggleLaunchAtLogin:),
+        target,
+    );
+    launch_item.setState(if launch_agent::is_installed() { 1 } else { 0 });
+    menu.addItem(&launch_item);
 
     menu.addItem(&action_item(
         mtm,

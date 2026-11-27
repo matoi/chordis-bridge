@@ -39,6 +39,26 @@ cargo build --release
 ./target/release/chordis-bridge --headless --debug
 ```
 
+## Auto-Start at Login (macOS LaunchAgent)
+
+You can toggle **Launch at Login** directly from the menu bar (which writes/removes `~/Library/LaunchAgents/com.matoi.chordis-bridge.plist` and also appears as a toggle in **System Settings → General → Login Items & Extensions → Allow in the Background**).
+
+To install the release binary into `~/.local/bin/chordis-bridge` and start it immediately under `launchd`, run `scripts/install-launchagent.sh`:
+
+```bash
+# Follow ~/.config/chordis-bridge/config.toml (recommended — menu bar checkbox auto-saves startup state)
+./scripts/install-launchagent.sh
+
+# Or pin startup mode explicitly via CLI flag in the LaunchAgent plist
+./scripts/install-launchagent.sh --enable-chord-layer
+./scripts/install-launchagent.sh --disable-chord-layer
+
+# Uninstall LaunchAgent
+./scripts/uninstall-launchagent.sh
+```
+
+Logs are written to `~/Library/Logs/chordis-bridge.log`. Selecting **Quit chordis-bridge** from the menu bar exits cleanly (`SuccessfulExit = false` prevents launchd from restarting after an intentional quit, while still restarting on unexpected crashes). Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar automatically updates `disable_chord_layer` in `~/.config/chordis-bridge/config.toml`, so your choice persists across logins.
+
 ## Menu Bar Indicators
 
 | Title | Meaning |

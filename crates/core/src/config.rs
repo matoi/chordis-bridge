@@ -62,6 +62,23 @@ impl Config {
         fs::write(path, Self::default_template_toml())
     }
 
+    /// Persist this configuration to `path`, creating parent directories as needed.
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+        }
+        let body = toml::to_string_pretty(self)
+            .map_err(|err| format!("failed to serialize config: {err}"))?;
+        let content = format!(
+            "# chordis-bridge configuration\n\
+             # `disable_chord_layer` is updated automatically when toggled from the menu bar.\n\n\
+             {body}"
+        );
+        fs::write(path, content)
+            .map_err(|err| format!("failed to write {}: {err}", path.display()))
+    }
+
     /// Look up an explicit override for the given Input Source ID.
     pub fn override_for(&self, input_source_id: &str) -> Option<bool> {
         self.input_sources.overrides.get(input_source_id).copied()
@@ -109,5 +126,27 @@ mod tests {
     fn template_toml_parses_cleanly() {
         let cfg: Config = toml::from_str(Config::default_template_toml()).expect("valid template");
         assert!(cfg.input_sources.overrides.is_empty());
+        assert!(!cfg.disable_chord_layer);
+    }
+
+    #[test]
+    fn save_and_reload_round_trip() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chordis-bridge-cfg-test-{}.toml",
+            std::process::id()
+        ));
+        let mut cfg = Config {
+            disable_chord_layer: true,
+            ..Config::default()
+        };
+        cfg.input_sources
+            .overrides
+            .insert("com.google.inputmethod.Japanese.base".to_string(), true);
+
+        cfg.save(&tmp).expect("save succeeds");
+        let loaded = Config::load_or_default(&tmp).expect("reload succeeds");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded, cfg);
     }
 }

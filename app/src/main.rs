@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 mod ime;
+mod launch_agent;
 mod runtime;
 mod transport;
 mod ui;

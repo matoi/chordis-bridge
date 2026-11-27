@@ -89,6 +89,12 @@ impl BridgeRuntime {
             "chordis-bridge: chord input layer {}",
             if next { "disabled (default layout)" } else { "enabled" }
         );
+        self.config.disable_chord_layer = next;
+        if let Some(path) = &self.config_path {
+            if let Err(err) = self.config.save(path) {
+                eprintln!("chordis-bridge: {err}");
+            }
+        }
         let actions = self.coordinator.set_chord_layer_disabled(next, now);
         self.dispatch(actions, transport);
     }
