@@ -107,6 +107,8 @@ cat > "${PLIST_PATH}" <<EOF
     <key>ProgramArguments</key>
     <array>
         <string>${BIN_PATH}</string>
+        <string>--log-file</string>
+        <string>${LOG_PATH}</string>
 ${EXTRA_ARGS}    </array>
     <key>RunAtLoad</key>
     <true/>
@@ -119,10 +121,8 @@ ${EXTRA_ARGS}    </array>
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
-    <key>StandardOutPath</key>
-    <string>${LOG_PATH}</string>
     <key>StandardErrorPath</key>
-    <string>${LOG_PATH}</string>
+    <string>${LOG_PATH}.stderr</string>
 </dict>
 </plist>
 EOF

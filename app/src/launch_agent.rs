@@ -46,6 +46,7 @@ pub mod macos {
     pub fn render_plist(bin_path: &Path, log_path: &Path) -> String {
         let bin = escape_xml(&bin_path.to_string_lossy());
         let log = escape_xml(&log_path.to_string_lossy());
+        let panic_log = escape_xml(&format!("{}.stderr", log_path.to_string_lossy()));
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -56,6 +57,8 @@ pub mod macos {
     <key>ProgramArguments</key>
     <array>
         <string>{bin}</string>
+        <string>--log-file</string>
+        <string>{log}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -68,10 +71,8 @@ pub mod macos {
     <string>Interactive</string>
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
-    <key>StandardOutPath</key>
-    <string>{log}</string>
     <key>StandardErrorPath</key>
-    <string>{log}</string>
+    <string>{panic_log}</string>
 </dict>
 </plist>
 "#

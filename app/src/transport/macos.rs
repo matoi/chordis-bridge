@@ -299,10 +299,10 @@ extern "C" fn on_device_matched(
 
         let open_ret = unsafe { IOHIDDeviceOpen(device, K_IO_HID_OPTIONS_TYPE_NONE) };
         if open_ret != K_IO_RETURN_SUCCESS {
-            eprintln!(
-                "chordis-bridge: IOHIDDeviceOpen failed: IOReturn 0x{:08X}",
+            crate::log::info(&format!(
+                "IOHIDDeviceOpen failed: IOReturn 0x{:08X}",
                 open_ret as u32
-            );
+            ));
             return;
         }
 

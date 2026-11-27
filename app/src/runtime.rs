@@ -5,30 +5,26 @@ use chordis_bridge_core::{Action, BridgeStatus, Config, Coordinator, ImeSnapshot
 use chordis_bridge_protocol::decode_response;
 
 use crate::ime::ImeTrigger;
+use crate::log;
 use crate::transport::{HidEvent, HidTransport};
 
 /// Main-thread bridge controller connecting OS IME observation, `Coordinator`,
 /// and the OS HID transport.
 pub struct BridgeRuntime {
     start: Instant,
-    debug: bool,
     config_path: Option<PathBuf>,
     config: Config,
     coordinator: Coordinator,
 }
 
 impl BridgeRuntime {
-    pub fn new(
-        config_path: Option<PathBuf>,
-        debug: bool,
-        cli_disable_chord_layer: Option<bool>,
-    ) -> Self {
+    pub fn new(config_path: Option<PathBuf>, cli_disable_chord_layer: Option<bool>) -> Self {
         let resolved_path = config_path.or_else(Config::default_path);
         let config = match &resolved_path {
             Some(path) => match Config::load_or_default(path) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    eprintln!("chordis-bridge: {err} (falling back to defaults)");
+                    log::info(&format!("{err} (falling back to defaults)"));
                     Config::default()
                 }
             },
@@ -41,7 +37,6 @@ impl BridgeRuntime {
 
         Self {
             start: Instant::now(),
-            debug,
             config_path: resolved_path,
             config,
             coordinator,
@@ -76,7 +71,7 @@ impl BridgeRuntime {
                     }
                 }
                 Err(err) => {
-                    eprintln!("chordis-bridge: {err}");
+                    log::info(&err);
                 }
             }
         }
@@ -85,14 +80,14 @@ impl BridgeRuntime {
     pub fn toggle_chord_layer_disabled(&mut self, transport: &dyn HidTransport) {
         let next = !self.coordinator.is_chord_layer_disabled();
         let now = self.now_ms();
-        eprintln!(
-            "chordis-bridge: chord input layer {}",
+        log::info(&format!(
+            "chord input layer {}",
             if next { "disabled (default layout)" } else { "enabled" }
-        );
+        ));
         self.config.disable_chord_layer = next;
         if let Some(path) = &self.config_path {
             if let Err(err) = self.config.save(path) {
-                eprintln!("chordis-bridge: {err}");
+                log::info(&err);
             }
         }
         let actions = self.coordinator.set_chord_layer_disabled(next, now);
@@ -145,15 +140,15 @@ impl BridgeRuntime {
         let now = self.now_ms();
         match event {
             HidEvent::Attached(info) => {
-                eprintln!(
-                    "chordis-bridge: attached {} [{}] (id={}, VID={:04X} PID={:04X})",
+                log::info(&format!(
+                    "attached {} [{}] (id={}, VID={:04X} PID={:04X})",
                     info.name, info.transport, info.id.0, info.vendor_id, info.product_id
-                );
+                ));
                 let actions = self.coordinator.on_device_attached(info, now);
                 self.dispatch(actions, transport);
             }
             HidEvent::Detached(device_id) => {
-                eprintln!("chordis-bridge: detached device id={}", device_id.0);
+                log::info(&format!("detached device id={}", device_id.0));
                 self.coordinator.on_device_detached(device_id);
             }
             HidEvent::Report { device_id, data } => match decode_response(&data) {
@@ -181,10 +176,10 @@ impl BridgeRuntime {
     pub fn toggle_pause(&mut self, transport: &dyn HidTransport) {
         let now = self.now_ms();
         let actions = if self.coordinator.is_paused() {
-            eprintln!("chordis-bridge: resumed");
+            log::info("resumed");
             self.coordinator.resume(now)
         } else {
-            eprintln!("chordis-bridge: paused");
+            log::info("paused");
             self.coordinator.pause(now)
         };
         self.dispatch(actions, transport);
@@ -213,8 +208,6 @@ impl BridgeRuntime {
     }
 
     fn log(&self, msg: &str) {
-        if self.debug {
-            eprintln!("chordis-bridge: {msg}");
-        }
+        log::debug(msg);
     }
 }

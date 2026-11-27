@@ -52,6 +52,10 @@ cargo build --release
 | `--enable-chord-layer` | Start with Chord Input layer enabled (overrides `config.toml`) |
 | `--disable-chord-layer` | Start with Chord Input layer disabled / default layout (overrides `config.toml`) |
 | `--config <PATH>` | Custom config file path (default: `~/.config/chordis-bridge/config.toml`) |
+| `--log-file <PATH>` | Write timestamped logs (`YYYY-MM-DD HH:MM:SS.mmm`) to `PATH` with automatic rotation |
+| `--log-max-bytes <N>` | Rotate log file after `N` bytes (default: `1048576` = 1 MiB, keeps 1 backup `.1`) |
+
+> **Single-instance guard**: `chordis-bridge` holds an advisory `flock` lock (`~/Library/Caches/chordis-bridge/chordis-bridge.lock`). Starting a second instance while one is already running exits cleanly with an error message showing the active PID.
 
 ## Auto-Start at Login (macOS LaunchAgent)
 

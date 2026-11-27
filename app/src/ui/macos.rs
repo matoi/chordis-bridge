@@ -17,6 +17,7 @@ use objc2_foundation::{NSNotification, NSObject, NSString, NSTimer};
 use crate::ime::macos::{current_input_source, DistributedImeObserver};
 use crate::ime::ImeTrigger;
 use crate::launch_agent::macos as launch_agent;
+use crate::log;
 use crate::runtime::BridgeRuntime;
 use crate::transport::macos::MacosHidTransport;
 use crate::transport::HidEvent;
@@ -146,7 +147,7 @@ define_class!(
                 unsafe {
                     pasteboard.setString_forType(&ns_str, NSPasteboardTypeString);
                 }
-                eprintln!("chordis-bridge: copied Input Source ID to clipboard: {id}");
+                log::info(&format!("copied Input Source ID to clipboard: {id}"));
             }
         }
 
@@ -154,16 +155,16 @@ define_class!(
         fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
             if launch_agent::is_installed() {
                 match launch_agent::uninstall() {
-                    Ok(()) => eprintln!("chordis-bridge: disabled Launch at Login"),
-                    Err(err) => eprintln!("chordis-bridge: {err}"),
+                    Ok(()) => log::info("disabled Launch at Login"),
+                    Err(err) => log::info(&err),
                 }
             } else {
                 match launch_agent::install() {
-                    Ok(path) => eprintln!(
-                        "chordis-bridge: enabled Launch at Login ({})",
+                    Ok(path) => log::info(&format!(
+                        "enabled Launch at Login ({})",
                         path.display()
-                    ),
-                    Err(err) => eprintln!("chordis-bridge: {err}"),
+                    )),
+                    Err(err) => log::info(&err),
                 }
             }
             self.ivars().state.borrow().refresh_ui(self);
@@ -174,7 +175,7 @@ define_class!(
             let path = self.ivars().state.borrow().runtime.config_path().cloned();
             if let Some(path) = path {
                 if let Err(err) = Config::ensure_template_exists(&path) {
-                    eprintln!("chordis-bridge: failed to create config file: {err}");
+                    log::info(&format!("failed to create config file: {err}"));
                     return;
                 }
                 let _ = ProcessCommand::new("/usr/bin/open").arg(&path).spawn();
@@ -270,11 +271,7 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         NSApplicationActivationPolicy::Accessory
     });
 
-    let mut runtime = BridgeRuntime::new(
-        opts.config_path,
-        opts.debug || opts.headless,
-        opts.disable_chord_layer,
-    );
+    let mut runtime = BridgeRuntime::new(opts.config_path, opts.disable_chord_layer);
     if let Some(initial) = current_input_source(runtime.config()) {
         runtime.set_initial_ime(initial);
     }
@@ -343,7 +340,7 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
     };
 
     if opts.headless {
-        eprintln!("chordis-bridge: running in headless mode (press Ctrl-C to stop)");
+        log::info("running in headless mode (press Ctrl-C to stop)");
     }
 
     app.run();
