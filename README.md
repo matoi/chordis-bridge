@@ -29,6 +29,12 @@ cargo build --release
 # Run as macOS menu bar app (no Dock icon)
 ./target/release/chordis-bridge
 
+# Start with Chord Input layer disabled (normal QWERTY/Romaji layout)
+./target/release/chordis-bridge --disable-chord-layer
+
+# Start with Chord Input layer enabled (overrides disable_chord_layer = true in config.toml)
+./target/release/chordis-bridge --enable-chord-layer
+
 # Run in terminal with verbose protocol/IME logging (useful for hardware testing)
 ./target/release/chordis-bridge --headless --debug
 ```

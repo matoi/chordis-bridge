@@ -18,7 +18,11 @@ pub struct BridgeRuntime {
 }
 
 impl BridgeRuntime {
-    pub fn new(config_path: Option<PathBuf>, debug: bool, cli_disable_chord_layer: bool) -> Self {
+    pub fn new(
+        config_path: Option<PathBuf>,
+        debug: bool,
+        cli_disable_chord_layer: Option<bool>,
+    ) -> Self {
         let resolved_path = config_path.or_else(Config::default_path);
         let config = match &resolved_path {
             Some(path) => match Config::load_or_default(path) {
@@ -31,9 +35,9 @@ impl BridgeRuntime {
             None => Config::default(),
         };
 
+        let initial_disabled = cli_disable_chord_layer.unwrap_or(config.disable_chord_layer);
         let mut coordinator = Coordinator::new(None);
-        let _ = coordinator
-            .set_chord_layer_disabled(cli_disable_chord_layer || config.disable_chord_layer, 0);
+        let _ = coordinator.set_chord_layer_disabled(initial_disabled, 0);
 
         Self {
             start: Instant::now(),
