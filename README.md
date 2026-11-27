@@ -43,9 +43,10 @@ cargo build --release
 
 | Title | Meaning |
 | :-: | --- |
-| `Cあ` | Keyboard(s) ready, IME ON (kana) |
-| `CA` | Keyboard(s) ready, IME OFF (ASCII) |
-| `C⊘` | Chord Input layer disabled (default QWERTY/Romaji layout mode) |
+| `Cあ` | Keyboard(s) ready, Chordis mode, IME ON (kana) |
+| `CA` | Keyboard(s) ready, Chordis mode, IME OFF (ASCII) |
+| `Rあ` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), IME ON (kana) |
+| `RA` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), IME OFF (ASCII) |
 | `C·` | No Chordis host-sync keyboards connected |
 | `C⏸` | Paused (`BYE` sent; keyboard operates in manual mode) |
 | `C!` | Protocol version mismatch on a connected keyboard |

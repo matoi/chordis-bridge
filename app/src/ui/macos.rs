@@ -346,15 +346,16 @@ fn update_status_item(
         .filter(|s| s.phase == SessionPhase::Ready)
         .count();
 
+    let ime_on = status.current_ime.as_ref().is_some_and(|i| i.chord_on);
     let title = if status.paused {
         "C⏸"
     } else if any_mismatch {
         "C!"
-    } else if status.chord_layer_disabled {
-        "C⊘"
     } else if ready_count == 0 {
         "C·"
-    } else if status.current_ime.as_ref().is_some_and(|i| i.chord_on) {
+    } else if status.chord_layer_disabled {
+        if ime_on { "Rあ" } else { "RA" }
+    } else if ime_on {
         "Cあ"
     } else {
         "CA"
@@ -468,7 +469,17 @@ fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
     match session.phase {
         SessionPhase::Ready => {
             if let Some(ack) = session.last_ack {
-                let state = if ack.state_on { "ON" } else { "OFF" };
+                let state = if ack.flags.layer_suppressed {
+                    if ack.flags.ime_on {
+                        "IME:ON · default"
+                    } else {
+                        "IME:OFF · default"
+                    }
+                } else if ack.state_on {
+                    "ON"
+                } else {
+                    "OFF"
+                };
                 let mut extras = Vec::new();
                 if !ack.flags.me {
                     extras.push("inactive");

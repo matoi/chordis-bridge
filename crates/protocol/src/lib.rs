@@ -16,12 +16,17 @@ pub const CMD_QUERY: u8 = 0x01;
 pub const CMD_IME: u8 = 0x02;
 pub const CMD_BYE: u8 = 0x03;
 
+/// Host -> Keyboard `IME` request flags (byte 5).
+pub const REQ_FLAG_SUPPRESS_LAYER: u8 = 1 << 0;
+
 pub const RSP_ACK: u8 = 0x01;
 pub const RSP_ERR: u8 = 0xFF;
 
 pub const FLAG_ME: u8 = 1 << 0;
 pub const FLAG_PT_WORD: u8 = 1 << 1;
 pub const FLAG_PENDING_OFF: u8 = 1 << 2;
+pub const FLAG_IME_ON: u8 = 1 << 3;
+pub const FLAG_LAYER_SUPPRESSED: u8 = 1 << 4;
 
 pub const ERR_BAD_HEADER: u8 = 0x01;
 pub const ERR_BAD_CMD: u8 = 0x02;
@@ -37,8 +42,9 @@ pub const SENDER_UNKNOWN: u8 = 0xFF;
 pub enum Command {
     /// Read-only handshake and status probe. Does not mark helper_known.
     Query,
-    /// Host IME state notification (`false` = OFF/ASCII, `true` = ON/kana).
-    Ime(bool),
+    /// Host IME state notification (`on`: true OS IME state; `suppress_layer`:
+    /// sync `ime_on` without activating the keyboard's Chord Input layer).
+    Ime { on: bool, suppress_layer: bool },
     /// Graceful helper exit or pause notification.
     Bye,
 }
@@ -46,12 +52,20 @@ pub enum Command {
 impl Command {
     /// Encode this command into an 8-byte HID Output Report.
     pub fn encode(self) -> [u8; REPORT_SIZE] {
-        let (cmd_type, state) = match self {
-            Command::Query => (CMD_QUERY, 0x00),
-            Command::Ime(on) => (CMD_IME, u8::from(on)),
-            Command::Bye => (CMD_BYE, 0x00),
+        let (cmd_type, state, flags) = match self {
+            Command::Query => (CMD_QUERY, 0x00, 0x00),
+            Command::Ime { on, suppress_layer } => (
+                CMD_IME,
+                u8::from(on),
+                if suppress_layer {
+                    REQ_FLAG_SUPPRESS_LAYER
+                } else {
+                    0x00
+                },
+            ),
+            Command::Bye => (CMD_BYE, 0x00, 0x00),
         };
-        [MAGIC[0], MAGIC[1], VERSION, cmd_type, state, 0x00, 0x00, 0x00]
+        [MAGIC[0], MAGIC[1], VERSION, cmd_type, state, flags, 0x00, 0x00]
     }
 }
 
@@ -64,6 +78,10 @@ pub struct AckFlags {
     pub pt_word: bool,
     /// Whether a deferred OFF is pending on the keyboard.
     pub pending_off: bool,
+    /// Keyboard's active logical host IME state (true = kana/ON).
+    pub ime_on: bool,
+    /// Whether Chord Input layer activation is currently suppressed (or layer-less build).
+    pub layer_suppressed: bool,
     /// Raw byte value for diagnostics.
     pub raw: u8,
 }
@@ -74,6 +92,8 @@ impl AckFlags {
             me: (raw & FLAG_ME) != 0,
             pt_word: (raw & FLAG_PT_WORD) != 0,
             pending_off: (raw & FLAG_PENDING_OFF) != 0,
+            ime_on: (raw & FLAG_IME_ON) != 0,
+            layer_suppressed: (raw & FLAG_LAYER_SUPPRESSED) != 0,
             raw,
         }
     }
@@ -251,12 +271,28 @@ mod tests {
             [0x43, 0x53, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
-            Command::Ime(false).encode(),
+            Command::Ime {
+                on: false,
+                suppress_layer: false
+            }
+            .encode(),
             [0x43, 0x53, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
-            Command::Ime(true).encode(),
+            Command::Ime {
+                on: true,
+                suppress_layer: false
+            }
+            .encode(),
             [0x43, 0x53, 0x01, 0x02, 0x01, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            Command::Ime {
+                on: true,
+                suppress_layer: true
+            }
+            .encode(),
+            [0x43, 0x53, 0x01, 0x02, 0x01, 0x01, 0x00, 0x00]
         );
         assert_eq!(
             Command::Bye.encode(),
@@ -266,7 +302,7 @@ mod tests {
 
     #[test]
     fn decode_ack_usb_and_ble_flags() {
-        let raw = [0x43, 0x53, 0x01, 0x01, 0x01, 0x05, 0x12, 0x00];
+        let raw = [0x43, 0x53, 0x01, 0x01, 0x01, 0x1D, 0x12, 0x00];
         let rsp = decode_response(&raw).expect("valid ack");
         assert_eq!(
             rsp,
@@ -277,7 +313,9 @@ mod tests {
                     me: true,
                     pt_word: false,
                     pending_off: true,
-                    raw: 0x05,
+                    ime_on: true,
+                    layer_suppressed: true,
+                    raw: 0x1D,
                 },
                 sender: Sender::Ble(2),
             })
@@ -286,7 +324,7 @@ mod tests {
 
     #[test]
     fn decode_ack_with_leading_zero_report_id() {
-        let raw = [0x00, 0x43, 0x53, 0x01, 0x01, 0x00, 0x03, 0x00, 0x00];
+        let raw = [0x00, 0x43, 0x53, 0x01, 0x01, 0x00, 0x0B, 0x00, 0x00];
         let rsp = decode_response(&raw).expect("valid ack with report id 0");
         assert_eq!(
             rsp,
@@ -297,7 +335,9 @@ mod tests {
                     me: true,
                     pt_word: true,
                     pending_off: false,
-                    raw: 0x03,
+                    ime_on: true,
+                    layer_suppressed: false,
+                    raw: 0x0B,
                 },
                 sender: Sender::Usb,
             })
