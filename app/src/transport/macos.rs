@@ -310,6 +310,8 @@ extern "C" fn on_device_matched(
         inner.next_id = inner.next_id.saturating_add(1);
 
         let name = read_device_string_prop(device, "Product")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| format!("Chordis HID #{}", device_id.0));
         let transport = read_device_string_prop(device, "Transport")
             .map(normalize_transport_name)
@@ -555,9 +557,13 @@ pub(crate) unsafe fn cf_string_to_rust(cf_str: CFStringRef) -> Option<String> {
 }
 
 fn normalize_transport_name(raw: String) -> String {
-    if raw.eq_ignore_ascii_case("BluetoothLowEnergy") || raw.eq_ignore_ascii_case("Bluetooth") {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("BluetoothLowEnergy")
+        || trimmed.eq_ignore_ascii_case("Bluetooth Low Energy")
+        || trimmed.eq_ignore_ascii_case("Bluetooth")
+    {
         "BLE".to_string()
     } else {
-        raw
+        trimmed.to_string()
     }
 }

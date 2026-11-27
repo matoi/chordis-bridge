@@ -9,12 +9,14 @@ mod ui;
 pub struct CliOptions {
     pub headless: bool,
     pub debug: bool,
+    pub disable_chord_layer: bool,
     pub config_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliOptions, String> {
     let mut headless = false;
     let mut debug = false;
+    let mut disable_chord_layer = false;
     let mut config_path = None;
 
     let mut args = std::env::args().skip(1);
@@ -22,6 +24,7 @@ fn parse_args() -> Result<CliOptions, String> {
         match arg.as_str() {
             "--headless" => headless = true,
             "--debug" | "-v" => debug = true,
+            "--disable-chord-layer" => disable_chord_layer = true,
             "--config" => {
                 let value = args
                     .next()
@@ -36,10 +39,11 @@ fn parse_args() -> Result<CliOptions, String> {
                      \tchordis-bridge [OPTIONS]\n\
                      \n\
                      OPTIONS:\n\
-                     \t--headless         Run without menu bar UI (terminal daemon mode)\n\
-                     \t--debug, -v        Print verbose protocol and IME events to stderr\n\
-                     \t--config <PATH>    Path to config.toml (default: ~/.config/chordis-bridge/config.toml)\n\
-                     \t--help, -h         Show this help message",
+                     \t--headless              Run without menu bar UI (terminal daemon mode)\n\
+                     \t--debug, -v             Print verbose protocol and IME events to stderr\n\
+                     \t--disable-chord-layer   Keep Chord Input layer OFF (normal QWERTY/Romaji mode)\n\
+                     \t--config <PATH>         Path to config.toml (default: ~/.config/chordis-bridge/config.toml)\n\
+                     \t--help, -h              Show this help message",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -51,6 +55,7 @@ fn parse_args() -> Result<CliOptions, String> {
     Ok(CliOptions {
         headless,
         debug,
+        disable_chord_layer,
         config_path,
     })
 }

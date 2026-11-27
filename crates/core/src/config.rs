@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 /// User configuration loaded from `~/.config/chordis-bridge/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
+    /// When true, never activate the keyboard's Chord Input layer (always send `IME 0`),
+    /// allowing normal default-layer Romaji input while keeping host sync running.
+    #[serde(default)]
+    pub disable_chord_layer: bool,
+
     #[serde(default)]
     pub input_sources: InputSourceConfig,
 }
@@ -65,6 +70,11 @@ impl Config {
     pub fn default_template_toml() -> &'static str {
         r#"# chordis-bridge configuration
 #
+# Set `disable_chord_layer = true` to start with Chord Input layer suppressed
+# (always sends OFF so you can type in the default QWERTY/Romaji layout).
+# You can also toggle this anytime from the menu bar checkbox.
+disable_chord_layer = false
+
 # Use the menu bar item "Copy Current Input Source ID" to inspect the exact
 # macOS Input Source ID for third-party IMEs (Google Japanese Input, azooKey,
 # Kawasemi, ATOK, etc.) and override whether Chord Input layer should be ON

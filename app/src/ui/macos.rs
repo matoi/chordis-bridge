@@ -102,6 +102,20 @@ define_class!(
             self.handle_ime_trigger(ImeTrigger::ForceResync("manual"));
         }
 
+        #[unsafe(method(onToggleDisableChordLayer:))]
+        fn on_toggle_disable_chord_layer(&self, _sender: Option<&AnyObject>) {
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                let AppState {
+                    runtime, transport, ..
+                } = &mut *state;
+                if let Some(transport) = transport.as_ref() {
+                    runtime.toggle_chord_layer_disabled(transport);
+                }
+            }
+            self.ivars().state.borrow().refresh_ui(self);
+        }
+
         #[unsafe(method(onTogglePause:))]
         fn on_toggle_pause(&self, _sender: Option<&AnyObject>) {
             {
@@ -149,7 +163,15 @@ define_class!(
 
         #[unsafe(method(onReloadConfig:))]
         fn on_reload_config(&self, _sender: Option<&AnyObject>) {
-            self.ivars().state.borrow_mut().runtime.reload_config();
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                let AppState {
+                    runtime, transport, ..
+                } = &mut *state;
+                if let Some(transport) = transport.as_ref() {
+                    runtime.reload_config(transport);
+                }
+            }
             self.handle_ime_trigger(ImeTrigger::ForceResync("config-reload"));
         }
 
@@ -228,7 +250,11 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         NSApplicationActivationPolicy::Accessory
     });
 
-    let mut runtime = BridgeRuntime::new(opts.config_path, opts.debug || opts.headless);
+    let mut runtime = BridgeRuntime::new(
+        opts.config_path,
+        opts.debug || opts.headless,
+        opts.disable_chord_layer,
+    );
     if let Some(initial) = current_input_source(runtime.config()) {
         runtime.set_initial_ime(initial);
     }
@@ -324,6 +350,8 @@ fn update_status_item(
         "C⏸"
     } else if any_mismatch {
         "C!"
+    } else if status.chord_layer_disabled {
+        "C⊘"
     } else if ready_count == 0 {
         "C·"
     } else if status.current_ime.as_ref().is_some_and(|i| i.chord_on) {
@@ -343,9 +371,14 @@ fn update_status_item(
     let ime_label = match &status.current_ime {
         Some(ime) => {
             let mode = if ime.chord_on { "ON (かな)" } else { "OFF (ASCII)" };
+            let suffix = if status.chord_layer_disabled {
+                " [Chord OFF]"
+            } else {
+                ""
+            };
             match &ime.localized_name {
-                Some(loc) if !loc.is_empty() => format!("IME: {mode} — {loc}"),
-                _ => format!("IME: {mode}"),
+                Some(loc) if !loc.is_empty() => format!("IME: {mode} — {loc}{suffix}"),
+                _ => format!("IME: {mode}{suffix}"),
             }
         }
         None => "IME: (unknown)".to_string(),
@@ -375,6 +408,15 @@ fn update_status_item(
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     // Actions
+    let disable_item = action_item(
+        mtm,
+        "Disable Chord Input Layer (Use Default Layout)",
+        sel!(onToggleDisableChordLayer:),
+        target,
+    );
+    disable_item.setState(if status.chord_layer_disabled { 1 } else { 0 });
+    menu.addItem(&disable_item);
+
     menu.addItem(&action_item(mtm, "Sync Now", sel!(onSyncNow:), target));
     let pause_title = if status.paused {
         "Resume Sync"

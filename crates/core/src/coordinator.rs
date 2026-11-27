@@ -70,6 +70,7 @@ pub struct SessionStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeStatus {
     pub paused: bool,
+    pub chord_layer_disabled: bool,
     pub current_ime: Option<ImeSnapshot>,
     pub sessions: Vec<SessionStatus>,
 }
@@ -162,6 +163,7 @@ pub struct Coordinator {
     sessions: BTreeMap<DeviceId, Session>,
     current_ime: Option<ImeSnapshot>,
     paused: bool,
+    chord_layer_disabled: bool,
 }
 
 impl Coordinator {
@@ -170,6 +172,7 @@ impl Coordinator {
             sessions: BTreeMap::new(),
             current_ime: initial_ime,
             paused: false,
+            chord_layer_disabled: false,
         }
     }
 
@@ -177,13 +180,43 @@ impl Coordinator {
         self.paused
     }
 
+    pub fn is_chord_layer_disabled(&self) -> bool {
+        self.chord_layer_disabled
+    }
+
     pub fn current_ime(&self) -> Option<&ImeSnapshot> {
         self.current_ime.as_ref()
+    }
+
+    fn effective_chord_on(&self) -> Option<bool> {
+        if self.chord_layer_disabled {
+            Some(false)
+        } else {
+            self.current_ime.as_ref().map(|ime| ime.chord_on)
+        }
+    }
+
+    /// Enable or disable suppressing the Chord Input layer (`true` = always send `IME 0`
+    /// so the keyboard stays on the default layout even when OS IME is ON).
+    pub fn set_chord_layer_disabled(&mut self, disabled: bool, now_ms: u64) -> Vec<Action> {
+        if self.chord_layer_disabled == disabled {
+            return Vec::new();
+        }
+        self.chord_layer_disabled = disabled;
+        if self.paused {
+            return Vec::new();
+        }
+        if let Some(target) = self.effective_chord_on() {
+            self.broadcast_ime(target, now_ms)
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn status(&self) -> BridgeStatus {
         BridgeStatus {
             paused: self.paused,
+            chord_layer_disabled: self.chord_layer_disabled,
             current_ime: self.current_ime.clone(),
             sessions: self.sessions.values().map(Session::status).collect(),
         }
@@ -229,6 +262,7 @@ impl Coordinator {
         response: Response,
         now_ms: u64,
     ) -> Vec<Action> {
+        let target_ime = self.effective_chord_on();
         let Some(session) = self.sessions.get_mut(&id) else {
             return Vec::new();
         };
@@ -251,9 +285,9 @@ impl Coordinator {
                         if matches!(completed.map(|f| f.command), Some(Command::Query)) {
                             session.phase = SessionPhase::Ready;
                             session.probe_attempts = 0;
-                            // Immediately push actual IME state once handshake succeeds.
-                            if let Some(ime) = &self.current_ime {
-                                if let Some(action) = session.queue_ime(ime.chord_on, now_ms) {
+                            // Immediately push effective IME state once handshake succeeds.
+                            if let Some(ime_on) = target_ime {
+                                if let Some(action) = session.queue_ime(ime_on, now_ms) {
                                     actions.push(action);
                                 }
                             }
@@ -288,8 +322,8 @@ impl Coordinator {
                                 session.schedule_probe_retry(now_ms);
                             }
                             SessionPhase::Ready => {
-                                if let Some(ime) = &self.current_ime {
-                                    session.pending_ime = Some(ime.chord_on);
+                                if let Some(ime_on) = target_ime {
+                                    session.pending_ime = Some(ime_on);
                                     session.retry_at_ms = Some(now_ms.saturating_add(BUSY_RETRY_MS));
                                 }
                             }
@@ -313,39 +347,38 @@ impl Coordinator {
     }
 
     /// Handle a normal OS IME change notification (differential: broadcasts only if
-    /// `chord_on` actually changed compared to the previous snapshot).
+    /// the effective Chord Input state changed compared to the previous snapshot).
     pub fn on_ime_changed(&mut self, snapshot: ImeSnapshot, now_ms: u64) -> Vec<Action> {
-        let changed = self
-            .current_ime
-            .as_ref()
-            .map(|prev| prev.chord_on != snapshot.chord_on)
-            .unwrap_or(true);
-        let chord_on = snapshot.chord_on;
+        let prev_effective = self.effective_chord_on();
         self.current_ime = Some(snapshot);
+        let next_effective = self.effective_chord_on();
 
-        if self.paused || !changed {
+        if self.paused || prev_effective == next_effective {
             return Vec::new();
         }
 
-        self.broadcast_ime(chord_on, now_ms)
+        match next_effective {
+            Some(chord_on) => self.broadcast_ime(chord_on, now_ms),
+            None => Vec::new(),
+        }
     }
 
-    /// Unconditionally broadcast the current IME state to all `Ready` sessions
+    /// Unconditionally broadcast the effective IME state to all `Ready` sessions
     /// (even if unchanged). Used on app switch, wake, screen unlock, and manual Sync Now.
     /// Also nudges any `Probing` session waiting on retry backoff to probe immediately.
     pub fn on_force_resync(&mut self, snapshot: ImeSnapshot, now_ms: u64) -> Vec<Action> {
-        let chord_on = snapshot.chord_on;
         self.current_ime = Some(snapshot);
 
         if self.paused {
             return Vec::new();
         }
 
+        let target = self.effective_chord_on().unwrap_or(false);
         let mut actions = Vec::new();
         for session in self.sessions.values_mut() {
             match session.phase {
                 SessionPhase::Ready => {
-                    if let Some(action) = session.queue_ime(chord_on, now_ms) {
+                    if let Some(action) = session.queue_ime(target, now_ms) {
                         actions.push(action);
                     }
                 }
@@ -671,5 +704,44 @@ mod tests {
         assert!(coord.tick(110 + BUSY_RETRY_MS - 1).is_empty());
         let retry = coord.tick(110 + BUSY_RETRY_MS);
         assert_eq!(retry, vec![Action::send(DeviceId(1), Command::Ime(true))]);
+    }
+
+    #[test]
+    fn disable_chord_layer_forces_off_and_restores_on_reenable() {
+        let mut coord = Coordinator::new(Some(ime(true)));
+        let _ = coord.on_device_attached(dev(1, "LiNEA40", "USB"), 0);
+        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(true, Sender::Usb), 20);
+
+        // Enabling disable_chord_layer while IME is ON immediately sends IME(false).
+        let a1 = coord.set_chord_layer_disabled(true, 100);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), Command::Ime(false))]);
+        assert!(coord.status().chord_layer_disabled);
+        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 110);
+
+        // Normal IME flips to OFF/ON do not turn Chord Input back ON.
+        assert!(coord.on_ime_changed(ime(false), 120).is_empty());
+        assert!(coord.on_ime_changed(ime(true), 130).is_empty());
+
+        // Force resync sends IME(false) even while OS IME is ON.
+        let a2 = coord.on_force_resync(ime(true), 140);
+        assert_eq!(a2, vec![Action::send(DeviceId(1), Command::Ime(false))]);
+        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 150);
+
+        // Newly attached keyboard while disabled also receives IME(false).
+        let _ = coord.on_device_attached(dev(2, "KobitoKey", "BLE"), 200);
+        let a3 = coord.on_response(DeviceId(2), ack(false, Sender::Ble(0)), 210);
+        assert_eq!(a3, vec![Action::send(DeviceId(2), Command::Ime(false))]);
+        let _ = coord.on_response(DeviceId(2), ack(false, Sender::Ble(0)), 220);
+
+        // Unchecking disable_chord_layer immediately restores IME(true) for all Ready keyboards.
+        let a4 = coord.set_chord_layer_disabled(false, 300);
+        assert_eq!(
+            a4,
+            vec![
+                Action::send(DeviceId(1), Command::Ime(true)),
+                Action::send(DeviceId(2), Command::Ime(true)),
+            ]
+        );
     }
 }

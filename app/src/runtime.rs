@@ -18,7 +18,7 @@ pub struct BridgeRuntime {
 }
 
 impl BridgeRuntime {
-    pub fn new(config_path: Option<PathBuf>, debug: bool) -> Self {
+    pub fn new(config_path: Option<PathBuf>, debug: bool, cli_disable_chord_layer: bool) -> Self {
         let resolved_path = config_path.or_else(Config::default_path);
         let config = match &resolved_path {
             Some(path) => match Config::load_or_default(path) {
@@ -31,12 +31,16 @@ impl BridgeRuntime {
             None => Config::default(),
         };
 
+        let mut coordinator = Coordinator::new(None);
+        let _ = coordinator
+            .set_chord_layer_disabled(cli_disable_chord_layer || config.disable_chord_layer, 0);
+
         Self {
             start: Instant::now(),
             debug,
             config_path: resolved_path,
             config,
-            coordinator: Coordinator::new(None),
+            coordinator,
         }
     }
 
@@ -52,18 +56,37 @@ impl BridgeRuntime {
         self.coordinator.status()
     }
 
-    pub fn reload_config(&mut self) {
+    pub fn reload_config(&mut self, transport: &dyn HidTransport) {
         if let Some(path) = &self.config_path {
             match Config::load_or_default(path) {
                 Ok(cfg) => {
+                    let disable_changed =
+                        cfg.disable_chord_layer != self.coordinator.is_chord_layer_disabled();
+                    let disabled = cfg.disable_chord_layer;
                     self.config = cfg;
                     self.log(&format!("reloaded config from {}", path.display()));
+                    if disable_changed {
+                        let now = self.now_ms();
+                        let actions = self.coordinator.set_chord_layer_disabled(disabled, now);
+                        self.dispatch(actions, transport);
+                    }
                 }
                 Err(err) => {
                     eprintln!("chordis-bridge: {err}");
                 }
             }
         }
+    }
+
+    pub fn toggle_chord_layer_disabled(&mut self, transport: &dyn HidTransport) {
+        let next = !self.coordinator.is_chord_layer_disabled();
+        let now = self.now_ms();
+        eprintln!(
+            "chordis-bridge: chord input layer {}",
+            if next { "disabled (default layout)" } else { "enabled" }
+        );
+        let actions = self.coordinator.set_chord_layer_disabled(next, now);
+        self.dispatch(actions, transport);
     }
 
     pub fn now_ms(&self) -> u64 {

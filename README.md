@@ -39,15 +39,20 @@ cargo build --release
 | :-: | --- |
 | `Cあ` | Keyboard(s) ready, IME ON (kana) |
 | `CA` | Keyboard(s) ready, IME OFF (ASCII) |
+| `C⊘` | Chord Input layer disabled (default QWERTY/Romaji layout mode) |
 | `C·` | No Chordis host-sync keyboards connected |
 | `C⏸` | Paused (`BYE` sent; keyboard operates in manual mode) |
 | `C!` | Protocol version mismatch on a connected keyboard |
 
 ## Configuration (`~/.config/chordis-bridge/config.toml`)
 
+Use **Disable Chord Input Layer (Use Default Layout)** in the menu bar to temporarily keep the Chord Input layer OFF (useful when practicing or switching back to normal QWERTY Romaji input), or set `disable_chord_layer = true` as the startup default in `config.toml`.
+
 Use **Copy Current Input Source ID** from the menu bar to inspect the exact macOS Input Source ID (for Google Japanese Input, azooKey, Kawasemi, ATOK, etc.) and override whether Chord Input should be ON (`true`) or OFF (`false`):
 
 ```toml
+disable_chord_layer = false
+
 [input_sources.overrides]
 "com.google.inputmethod.Japanese.base" = true
 "com.google.inputmethod.Japanese.Roman" = false
