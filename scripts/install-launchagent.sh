@@ -131,6 +131,12 @@ plutil -lint "${PLIST_PATH}" >/dev/null
 
 UID_NUM="$(id -u)"
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+for _ in $(seq 1 30); do
+    if ! launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
 launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}"
 
 echo "Installed and started LaunchAgent: ${LABEL}"
