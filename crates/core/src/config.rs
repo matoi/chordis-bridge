@@ -1,15 +1,16 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use chordis_bridge_protocol::SOURCE_ID_UNMAPPED;
 use serde::{Deserialize, Serialize};
 
 /// User configuration loaded from `~/.config/chordis-bridge/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
-    /// When true, never activate the keyboard's Chord Input layer (always send `IME 0`),
-    /// allowing normal default-layer Romaji input while keeping host sync running.
+    /// When true, sync true `source_id` while setting `REQ_FLAG_SUPPRESS_LAYER`
+    /// so keyboards stay on their default layout.
     #[serde(default)]
     pub disable_chord_layer: bool,
 
@@ -19,9 +20,29 @@ pub struct Config {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputSourceConfig {
-    /// Explicit per-Input-Source-ID overrides (`true` = Chord Input ON, `false` = OFF).
+    /// Explicit mapping between protocol numeric IDs (`0..=254`) and OS Input Source IDs.
+    /// When empty, `chordis-bridge` automatically generates slots in memory from currently
+    /// enabled OS keyboard input sources.
     #[serde(default)]
-    pub overrides: BTreeMap<String, bool>,
+    pub slots: Vec<InputSourceSlot>,
+}
+
+/// Mapping of one protocol numeric source ID to one primary OS Input Source ID
+/// (and optional additional OS Input Source IDs that should resolve to the same numeric ID).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputSourceSlot {
+    pub id: u8,
+    pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub match_ids: Vec<String>,
+}
+
+impl InputSourceSlot {
+    pub fn matches_os_source(&self, os_source_id: &str) -> bool {
+        self.source_id == os_source_id || self.match_ids.iter().any(|m| m == os_source_id)
+    }
 }
 
 impl Config {
@@ -41,64 +62,168 @@ impl Config {
         })
     }
 
+    /// Validate slot IDs and OS source ID uniqueness.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_sources = BTreeSet::new();
+
+        for slot in &self.input_sources.slots {
+            if slot.id == SOURCE_ID_UNMAPPED {
+                return Err(format!(
+                    "input_sources.slots: id {SOURCE_ID_UNMAPPED} (0xFF) is reserved for unmapped sources"
+                ));
+            }
+            if !seen_ids.insert(slot.id) {
+                return Err(format!("input_sources.slots: duplicate slot id {}", slot.id));
+            }
+            if slot.source_id.trim().is_empty() {
+                return Err(format!(
+                    "input_sources.slots: slot id {} has an empty source_id",
+                    slot.id
+                ));
+            }
+            if !seen_sources.insert(slot.source_id.as_str()) {
+                return Err(format!(
+                    "input_sources.slots: duplicate OS source_id {:?}",
+                    slot.source_id
+                ));
+            }
+            for extra in &slot.match_ids {
+                if extra.trim().is_empty() {
+                    return Err(format!(
+                        "input_sources.slots: slot id {} contains an empty entry in match_ids",
+                        slot.id
+                    ));
+                }
+                if !seen_sources.insert(extra.as_str()) {
+                    return Err(format!(
+                        "input_sources.slots: duplicate OS source_id {:?}",
+                        extra
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Parse and validate configuration from TOML text.
+    pub fn from_toml_str(content: &str) -> Result<Self, String> {
+        let cfg: Self =
+            toml::from_str(content).map_err(|err| format!("invalid TOML syntax: {err}"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
     /// Load configuration from `path`. Missing files yield `Config::default()`.
     pub fn load_or_default(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
-            Ok(content) => toml::from_str(&content)
+            Ok(content) => Self::from_toml_str(&content)
                 .map_err(|err| format!("failed to parse {}: {err}", path.display())),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(format!("failed to read {}: {err}", path.display())),
         }
     }
 
-    /// Ensure a template config file exists at `path` (does not overwrite existing files).
-    pub fn ensure_template_exists(path: &Path) -> io::Result<()> {
-        if path.exists() {
-            return Ok(());
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(path, Self::default_template_toml())
+    /// Whether explicit slots are configured in this config.
+    pub fn has_explicit_slots(&self) -> bool {
+        !self.input_sources.slots.is_empty()
     }
 
-    /// Persist this configuration to `path`, creating parent directories as needed.
-    pub fn save(&self, path: &Path) -> Result<(), String> {
+    /// Render this configuration as human-friendly commented TOML.
+    /// `localized_names` maps OS `source_id` -> display name (appended as inline comments).
+    pub fn render_toml(&self, localized_names: &BTreeMap<String, String>) -> String {
+        let mut out = String::new();
+        out.push_str("# chordis-bridge configuration\n");
+        out.push_str("#\n");
+        out.push_str("# Set `disable_chord_layer = true` to start with Chord Input layer suppressed\n");
+        out.push_str("# (default layout mode while keeping host source ID sync running).\n");
+        out.push_str("# Toggling \"Disable Chord Input Layer\" in the menu bar overrides this for the\n");
+        out.push_str("# current session only without modifying this file.\n");
+        out.push_str(&format!("disable_chord_layer = {}\n", self.disable_chord_layer));
+
+        out.push_str("\n# Mapping between numeric protocol source IDs (0..=254) and OS Input Source IDs.\n");
+        out.push_str("# Reorder `id` values below to match your keyboard keymap/firmware.\n");
+        out.push_str("# Regenerate from currently enabled macOS input sources with:\n");
+        out.push_str("#   chordis-bridge --generate-config\n");
+
+        if self.input_sources.slots.is_empty() {
+            out.push_str("#\n");
+            out.push_str("# [[input_sources.slots]]\n");
+            out.push_str("# id = 0\n");
+            out.push_str("# badge = \"A\"\n");
+            out.push_str("# source_id = \"com.apple.keylayout.ABC\"\n");
+            out.push_str("#\n");
+            out.push_str("# [[input_sources.slots]]\n");
+            out.push_str("# id = 1\n");
+            out.push_str("# badge = \"あ\"\n");
+            out.push_str("# source_id = \"com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese\"\n");
+        } else {
+            for slot in &self.input_sources.slots {
+                out.push_str("\n[[input_sources.slots]]\n");
+                out.push_str(&format!("id = {}\n", slot.id));
+                if let Some(badge) = &slot.badge {
+                    out.push_str(&format!(
+                        "badge = {}\n",
+                        toml::Value::String(badge.clone())
+                    ));
+                }
+                let escaped_source = toml::Value::String(slot.source_id.clone());
+                if let Some(name) = localized_names
+                    .get(&slot.source_id)
+                    .filter(|n| !n.trim().is_empty())
+                {
+                    let sanitized = name.replace(['\r', '\n'], " ");
+                    out.push_str(&format!("source_id = {escaped_source} # {sanitized}\n"));
+                } else {
+                    out.push_str(&format!("source_id = {escaped_source}\n"));
+                }
+                if !slot.match_ids.is_empty() {
+                    let vals = slot
+                        .match_ids
+                        .iter()
+                        .map(|m| toml::Value::String(m.clone()).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("match_ids = [{vals}]\n"));
+                }
+            }
+        }
+
+        out
+    }
+
+    /// Write rendered TOML to `path`, creating parent directories as needed.
+    pub fn write_rendered(
+        &self,
+        path: &Path,
+        localized_names: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        self.validate()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self)
-            .map_err(|err| format!("failed to serialize config: {err}"))?;
-        let content = format!("# chordis-bridge configuration\n\n{body}");
+        let content = self.render_toml(localized_names);
         fs::write(path, content)
             .map_err(|err| format!("failed to write {}: {err}", path.display()))
     }
 
-    /// Look up an explicit override for the given Input Source ID.
-    pub fn override_for(&self, input_source_id: &str) -> Option<bool> {
-        self.input_sources.overrides.get(input_source_id).copied()
-    }
-
-    pub fn default_template_toml() -> &'static str {
-        r#"# chordis-bridge configuration
-#
-# Set `disable_chord_layer = true` to start with Chord Input layer suppressed
-# (default layout mode while keeping host IME sync running).
-# Toggling "Disable Chord Input Layer" in the menu bar overrides this for the
-# current session only without modifying this file.
-disable_chord_layer = false
-
-# Use the menu bar item "Copy Current Input Source ID" to inspect the exact
-# macOS Input Source ID for third-party IMEs (Google Japanese Input, azooKey,
-# Kawasemi, ATOK, etc.) and override whether Chord Input layer should be ON
-# (true) or OFF (false).
-
-[input_sources.overrides]
-# "com.google.inputmethod.Japanese.base" = true
-# "com.google.inputmethod.Japanese.Roman" = false
-# "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese" = true
-"#
+    /// Ensure a config file exists at `path`. Does not overwrite existing files.
+    pub fn ensure_exists_with_slots(
+        path: &Path,
+        initial_slots: &[InputSourceSlot],
+        localized_names: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        if path.exists() {
+            return Ok(());
+        }
+        let cfg = Self {
+            disable_chord_layer: false,
+            input_sources: InputSourceConfig {
+                slots: initial_slots.to_vec(),
+            },
+        };
+        cfg.write_rendered(path, localized_names)
     }
 }
 
@@ -107,40 +232,111 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_overrides_toml() {
+    fn parse_multi_source_slots_toml() {
         let raw = r#"
-[input_sources.overrides]
-"com.example.CustomKana" = true
-"com.example.CustomAscii" = false
+disable_chord_layer = false
+
+[[input_sources.slots]]
+id = 0
+badge = "A"
+source_id = "com.apple.keylayout.ABC"
+
+[[input_sources.slots]]
+id = 1
+badge = "あ"
+source_id = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+match_ids = ["com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana"]
+
+[[input_sources.slots]]
+id = 2
+badge = "한"
+source_id = "com.apple.inputmethod.Korean.2SetKorean"
 "#;
-        let cfg: Config = toml::from_str(raw).expect("valid config");
-        assert_eq!(cfg.override_for("com.example.CustomKana"), Some(true));
-        assert_eq!(cfg.override_for("com.example.CustomAscii"), Some(false));
-        assert_eq!(cfg.override_for("com.example.Unknown"), None);
+        let cfg = Config::from_toml_str(raw).expect("valid config");
+        assert_eq!(cfg.input_sources.slots.len(), 3);
+        assert_eq!(cfg.input_sources.slots[0].id, 0);
+        assert_eq!(cfg.input_sources.slots[1].badge.as_deref(), Some("あ"));
+        assert!(cfg.input_sources.slots[1]
+            .matches_os_source("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana"));
+        assert_eq!(cfg.input_sources.slots[2].id, 2);
     }
 
     #[test]
-    fn template_toml_parses_cleanly() {
-        let cfg: Config = toml::from_str(Config::default_template_toml()).expect("valid template");
-        assert!(cfg.input_sources.overrides.is_empty());
-        assert!(!cfg.disable_chord_layer);
+    fn validate_rejects_reserved_and_duplicate_entries() {
+        let reserved = r#"
+[[input_sources.slots]]
+id = 255
+source_id = "com.apple.keylayout.ABC"
+"#;
+        assert!(Config::from_toml_str(reserved).is_err());
+
+        let dup_id = r#"
+[[input_sources.slots]]
+id = 0
+source_id = "com.apple.keylayout.ABC"
+
+[[input_sources.slots]]
+id = 0
+source_id = "com.apple.keylayout.US"
+"#;
+        assert!(Config::from_toml_str(dup_id).is_err());
+
+        let dup_source = r#"
+[[input_sources.slots]]
+id = 0
+source_id = "com.apple.keylayout.ABC"
+
+[[input_sources.slots]]
+id = 1
+source_id = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+match_ids = ["com.apple.keylayout.ABC"]
+"#;
+        assert!(Config::from_toml_str(dup_source).is_err());
     }
 
     #[test]
-    fn save_and_reload_round_trip() {
+    fn render_and_reload_round_trip() {
         let tmp = std::env::temp_dir().join(format!(
-            "chordis-bridge-cfg-test-{}.toml",
+            "chordis-bridge-cfg-v2-test-{}.toml",
             std::process::id()
         ));
-        let mut cfg = Config {
+        let cfg = Config {
             disable_chord_layer: true,
-            ..Config::default()
+            input_sources: InputSourceConfig {
+                slots: vec![
+                    InputSourceSlot {
+                        id: 0,
+                        source_id: "com.apple.keylayout.ABC".to_string(),
+                        badge: Some("A".to_string()),
+                        match_ids: Vec::new(),
+                    },
+                    InputSourceSlot {
+                        id: 1,
+                        source_id: "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
+                            .to_string(),
+                        badge: Some("あ".to_string()),
+                        match_ids: Vec::new(),
+                    },
+                    InputSourceSlot {
+                        id: 2,
+                        source_id: "com.apple.inputmethod.Korean.2SetKorean".to_string(),
+                        badge: Some("한".to_string()),
+                        match_ids: Vec::new(),
+                    },
+                ],
+            },
         };
-        cfg.input_sources
-            .overrides
-            .insert("com.google.inputmethod.Japanese.base".to_string(), true);
+        let mut names = BTreeMap::new();
+        names.insert("com.apple.keylayout.ABC".to_string(), "ABC".to_string());
+        names.insert(
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese".to_string(),
+            "ひらがな".to_string(),
+        );
 
-        cfg.save(&tmp).expect("save succeeds");
+        cfg.write_rendered(&tmp, &names).expect("write succeeds");
+        let text = fs::read_to_string(&tmp).expect("read rendered");
+        assert!(text.contains("# ひらがな"));
+
         let loaded = Config::load_or_default(&tmp).expect("reload succeeds");
         let _ = fs::remove_file(&tmp);
 

@@ -1,24 +1,35 @@
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use chordis_bridge_core::{Action, BridgeStatus, Config, Coordinator, ImeSnapshot};
-use chordis_bridge_protocol::decode_response;
+use chordis_bridge_core::{
+    generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, ImeSnapshot,
+    InputSourceConfig, InputSourceSlot, OsInputSourceContext,
+};
+use chordis_bridge_protocol::{decode_response, SOURCE_ID_UNMAPPED};
 
 use crate::ime::ImeTrigger;
 use crate::log;
 use crate::transport::{HidEvent, HidTransport};
 
-/// Main-thread bridge controller connecting OS IME observation, `Coordinator`,
+/// Main-thread bridge controller connecting OS input source observation, `Coordinator`,
 /// and the OS HID transport.
 pub struct BridgeRuntime {
     start: Instant,
     config_path: Option<PathBuf>,
     config: Config,
+    os_context: OsInputSourceContext,
+    auto_slots: Vec<InputSourceSlot>,
     coordinator: Coordinator,
 }
 
 impl BridgeRuntime {
-    pub fn new(config_path: Option<PathBuf>, cli_disable_chord_layer: Option<bool>) -> Self {
+    pub fn new(
+        config_path: Option<PathBuf>,
+        cli_disable_chord_layer: Option<bool>,
+        os_context: OsInputSourceContext,
+    ) -> Self {
         let resolved_path = config_path.or_else(Config::default_path);
         let config = match &resolved_path {
             Some(path) => match Config::load_or_default(path) {
@@ -31,6 +42,7 @@ impl BridgeRuntime {
             None => Config::default(),
         };
 
+        let auto_slots = generate_slots_from_os(&os_context);
         let initial_disabled = cli_disable_chord_layer.unwrap_or(config.disable_chord_layer);
         let mut coordinator = Coordinator::new(None);
         let _ = coordinator.set_chord_layer_disabled(initial_disabled, 0);
@@ -39,12 +51,10 @@ impl BridgeRuntime {
             start: Instant::now(),
             config_path: resolved_path,
             config,
+            os_context,
+            auto_slots,
             coordinator,
         }
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.config
     }
 
     pub fn config_path(&self) -> Option<&PathBuf> {
@@ -53,6 +63,76 @@ impl BridgeRuntime {
 
     pub fn status(&self) -> BridgeStatus {
         self.coordinator.status()
+    }
+
+    /// Active slot mappings: explicit `config.toml` slots when present, otherwise
+    /// auto-generated slots from currently enabled OS input sources.
+    pub fn effective_slots(&self) -> &[InputSourceSlot] {
+        if self.config.has_explicit_slots() {
+            &self.config.input_sources.slots
+        } else {
+            &self.auto_slots
+        }
+    }
+
+    pub fn using_auto_slots(&self) -> bool {
+        !self.config.has_explicit_slots()
+    }
+
+    pub fn os_localized_names(&self) -> BTreeMap<String, String> {
+        self.os_context.localized_names()
+    }
+
+    /// Refresh cached OS input source context and recompute in-memory auto slots.
+    pub fn refresh_os_context(&mut self, os_context: OsInputSourceContext) {
+        self.auto_slots = generate_slots_from_os(&os_context);
+        self.os_context = os_context;
+    }
+
+    /// Generate a commented `config.toml` from currently enabled OS input sources and
+    /// write it to the configured path (backing up any existing file to `.bak`).
+    pub fn generate_and_save_config(
+        &mut self,
+        os_context: OsInputSourceContext,
+    ) -> Result<PathBuf, String> {
+        self.refresh_os_context(os_context);
+        let path = self
+            .config_path
+            .clone()
+            .ok_or_else(|| "cannot determine config file path".to_string())?;
+
+        if path.exists() {
+            let mut backup = path.clone().into_os_string();
+            backup.push(".bak");
+            let backup_path = PathBuf::from(backup);
+            fs::copy(&path, &backup_path).map_err(|err| {
+                format!(
+                    "failed to back up {} to {}: {err}",
+                    path.display(),
+                    backup_path.display()
+                )
+            })?;
+            log::info(&format!(
+                "backed up existing config to {}",
+                backup_path.display()
+            ));
+        }
+
+        let generated = Config {
+            disable_chord_layer: self.config.disable_chord_layer,
+            input_sources: InputSourceConfig {
+                slots: self.auto_slots.clone(),
+            },
+        };
+        let names = self.os_context.localized_names();
+        generated.write_rendered(&path, &names)?;
+        self.config = generated;
+        log::info(&format!(
+            "generated {} input source slot(s) into {}",
+            self.config.input_sources.slots.len(),
+            path.display()
+        ));
+        Ok(path)
     }
 
     pub fn reload_config(&mut self, transport: &dyn HidTransport) {
@@ -82,7 +162,11 @@ impl BridgeRuntime {
         let now = self.now_ms();
         log::info(&format!(
             "chord input layer {}",
-            if next { "disabled (default layout)" } else { "enabled" }
+            if next {
+                "disabled (default layout)"
+            } else {
+                "enabled"
+            }
         ));
         let actions = self.coordinator.set_chord_layer_disabled(next, now);
         self.dispatch(actions, transport);
@@ -95,9 +179,15 @@ impl BridgeRuntime {
     pub fn set_initial_ime(&mut self, snapshot: ImeSnapshot) {
         let now = self.now_ms();
         self.log(&format!(
-            "initial IME: {} (id={})",
-            if snapshot.chord_on { "ON" } else { "OFF" },
-            snapshot.id
+            "initial source: {} [{}] (os_id={}, mode={})",
+            format_source_id(snapshot.source_id),
+            snapshot.badge,
+            snapshot.os_source_id,
+            if self.using_auto_slots() {
+                "auto"
+            } else {
+                "config"
+            }
         ));
         let _ = self.coordinator.on_ime_changed(snapshot, now);
     }
@@ -112,17 +202,28 @@ impl BridgeRuntime {
         let actions = match trigger {
             ImeTrigger::SourceChanged => {
                 self.log(&format!(
-                    "IME changed: {} (id={})",
-                    if snapshot.chord_on { "ON" } else { "OFF" },
-                    snapshot.id
+                    "source changed: {} [{}] (os_id={})",
+                    format_source_id(snapshot.source_id),
+                    snapshot.badge,
+                    snapshot.os_source_id
                 ));
                 self.coordinator.on_ime_changed(snapshot, now)
             }
+            ImeTrigger::EnabledSourcesChanged => {
+                self.log(&format!(
+                    "enabled sources changed: {} [{}] (os_id={})",
+                    format_source_id(snapshot.source_id),
+                    snapshot.badge,
+                    snapshot.os_source_id
+                ));
+                self.coordinator.on_force_resync(snapshot, now)
+            }
             ImeTrigger::ForceResync(reason) => {
                 self.log(&format!(
-                    "IME resync ({reason}): {} (id={})",
-                    if snapshot.chord_on { "ON" } else { "OFF" },
-                    snapshot.id
+                    "source resync ({reason}): {} [{}] (os_id={})",
+                    format_source_id(snapshot.source_id),
+                    snapshot.badge,
+                    snapshot.os_source_id
                 ));
                 self.coordinator.on_force_resync(snapshot, now)
             }
@@ -206,11 +307,19 @@ impl BridgeRuntime {
     }
 }
 
+pub fn format_source_id(source_id: u8) -> String {
+    if source_id == SOURCE_ID_UNMAPPED {
+        "unmapped".to_string()
+    } else {
+        format!("#{source_id}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
 
-    use chordis_bridge_core::DeviceId;
+    use chordis_bridge_core::{DeviceId, MacosInputSourceProps};
     use chordis_bridge_protocol::REPORT_SIZE;
 
     use super::*;
@@ -227,6 +336,30 @@ mod tests {
         }
     }
 
+    fn sample_os_ctx() -> OsInputSourceContext {
+        OsInputSourceContext {
+            enabled_sources: vec![
+                MacosInputSourceProps {
+                    id: "com.apple.keylayout.ABC".to_string(),
+                    localized_name: Some("ABC".to_string()),
+                    is_ascii_capable: true,
+                    languages: vec!["en".to_string()],
+                },
+                MacosInputSourceProps {
+                    id: "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese".to_string(),
+                    localized_name: Some("ひらがな".to_string()),
+                    is_ascii_capable: false,
+                    languages: vec!["ja".to_string()],
+                },
+            ],
+            default_ascii_source_id: Some("com.apple.keylayout.ABC".to_string()),
+            preferred_language_source_ids: vec![
+                "com.apple.keylayout.ABC".to_string(),
+                "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese".to_string(),
+            ],
+        }
+    }
+
     #[test]
     fn toggle_chord_layer_does_not_overwrite_config_file() {
         let path = std::env::temp_dir().join(format!(
@@ -236,13 +369,44 @@ mod tests {
         let original = "# user comment\ndisable_chord_layer = false\n";
         fs::write(&path, original).expect("write test config");
 
-        let mut runtime = BridgeRuntime::new(Some(path.clone()), None);
+        let mut runtime = BridgeRuntime::new(Some(path.clone()), None, sample_os_ctx());
         assert!(!runtime.status().chord_layer_disabled);
+        assert!(runtime.using_auto_slots());
+        assert_eq!(runtime.effective_slots().len(), 2);
 
         runtime.toggle_chord_layer_disabled(&NoopTransport);
         assert!(runtime.status().chord_layer_disabled);
         assert_eq!(fs::read_to_string(&path).expect("read config"), original);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn generate_and_save_config_creates_backup_and_switches_to_explicit_mode() {
+        let path = std::env::temp_dir().join(format!(
+            "chordis-bridge-gen-test-{}.toml",
+            std::process::id()
+        ));
+        let backup = PathBuf::from(format!("{}.bak", path.display()));
+        let original = "disable_chord_layer = true\n";
+        fs::write(&path, original).expect("write original config");
+
+        let mut runtime = BridgeRuntime::new(Some(path.clone()), None, sample_os_ctx());
+        assert!(runtime.using_auto_slots());
+
+        let saved = runtime
+            .generate_and_save_config(sample_os_ctx())
+            .expect("generate succeeds");
+        assert_eq!(saved, path);
+        assert!(!runtime.using_auto_slots());
+        assert_eq!(runtime.effective_slots().len(), 2);
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), original);
+
+        let reloaded = Config::load_or_default(&path).expect("reload generated config");
+        assert!(reloaded.disable_chord_layer);
+        assert_eq!(reloaded.input_sources.slots.len(), 2);
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&backup);
     }
 }

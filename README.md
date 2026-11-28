@@ -1,8 +1,8 @@
 # chordis-bridge
 
-Host OS IME synchronization helper for [zmk-chord-input-system](https://github.com/matoi/zmk-chord-input-system) (Chordis).
+Host OS input source synchronization helper for [zmk-chord-input-system](https://github.com/matoi/zmk-chord-input-system) (Chordis).
 
-Monitors host OS IME state and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the unidirectional S2 protocol.
+Monitors host OS keyboard input sources (read-only, no Accessibility or Input Monitoring permissions required) and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the unidirectional S2 protocol (**v2**, numeric input source IDs `0..=254` plus `0xFF` for unmapped sources).
 
 ## Requirements
 
@@ -14,18 +14,32 @@ Monitors host OS IME state and notifies Chordis ZMK keyboards over a vendor-defi
 ```text
 chordis-bridge/
 ├── crates/
-│   ├── protocol/      8-byte binary protocol encode/decode & constants (zero dependencies)
-│   └── core/          Multi-keyboard session coordinator, coalescing, macOS IME classifier, TOML config
+│   ├── protocol/      8-byte binary protocol v2 encode/decode & constants (zero dependencies)
+│   └── core/          Multi-keyboard session coordinator, coalescing, multi-source slot mapping & TOML config
 ├── app/
 │   └── src/
 │       ├── transport/     OS HID adapter (macOS: IOKit.hid / IOHIDManager on main CFRunLoop)
-│       ├── ime/           OS IME observer (macOS: Carbon TIS + distributed notifications + NSWorkspace)
+│       ├── ime/           OS input source observer & enumerator (macOS: Carbon TIS + distributed notifications)
 │       ├── launch_agent.rs macOS LaunchAgent plist manager
 │       └── ui/            Menu bar / tray app (macOS: native NSStatusBar + --headless mode)
 └── scripts/
     ├── install-launchagent.sh     Build, install ~/.local/bin/chordis-bridge, register & start LaunchAgent
     └── uninstall-launchagent.sh   Stop and remove LaunchAgent (optionally remove binary)
 ```
+
+## Protocol v2 Overview
+
+`chordis-bridge` uses a unidirectional S2 protocol (`VERSION = 0x02`). Protocol v1 firmware is intentionally rejected with `VersionMismatch` (`C!`).
+
+- **Host → Keyboard (`CMD_SOURCE = 0x02`)**:
+  - `byte 4`: `source_id` (`0..=254` = configured/auto-generated slot ID, `0xFF` = unmapped OS input source)
+  - `byte 5`: `flags` (`bit 0` = `REQ_FLAG_SUPPRESS_LAYER`)
+- **Keyboard → Host (`RSP_ACK = 0x01`)**:
+  - `byte 4`: keyboard's current `source_id`
+  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`)
+  - `byte 6`: `sender` (`USB` / `BLE#n`)
+
+Input source switching itself stays on the OS/keyboard side (standard HID keys such as `LANG1`/`LANG2`, OS shortcuts, or IME shortcuts); `chordis-bridge` never switches OS input sources itself and only observes and broadcasts the resolved numeric ID.
 
 ## Install via Homebrew (macOS, Recommended)
 
@@ -65,10 +79,17 @@ cargo test --workspace
 # Build release binary
 cargo build --release
 
+# Inspect enabled macOS input sources and auto-assigned IDs
+./target/release/chordis-bridge --list-input-sources
+
+# Preview or write auto-generated config.toml
+./target/release/chordis-bridge --generate-config
+./target/release/chordis-bridge --write-config
+
 # Run as macOS menu bar app (no Dock icon)
 ./target/release/chordis-bridge
 
-# Run in terminal with verbose protocol/IME logging (useful for hardware testing)
+# Run in terminal with verbose protocol/source logging (useful for hardware testing)
 ./target/release/chordis-bridge --headless --debug
 ```
 
@@ -77,15 +98,19 @@ cargo build --release
 | Option | Description |
 | --- | --- |
 | `--headless` | Run without menu bar UI (terminal daemon mode) |
-| `--debug`, `-v` | Print verbose protocol and IME events to stderr |
+| `--debug`, `-v` | Print verbose protocol and input source events to stderr |
 | `--enable-chord-layer` | Start with Chord Input layer enabled (overrides `config.toml`) |
 | `--disable-chord-layer` | Start with Chord Input layer disabled / default layout (overrides `config.toml`) |
 | `--config <PATH>` | Custom config file path (default: `~/.config/chordis-bridge/config.toml`) |
+| `--list-input-sources` | Print all enabled macOS keyboard input sources and their auto-assigned IDs, then exit |
+| `--generate-config` | Print a `config.toml` generated from currently enabled macOS input sources, then exit |
+| `--write-config` | Write the auto-generated `config.toml` to `--config` path (fails if file exists unless `--force` is given) |
+| `--force` | Allow `--write-config` to overwrite an existing config file |
 | `--log-file <PATH>` | Write timestamped logs (`YYYY-MM-DD HH:MM:SS.mmm`) to `PATH` with automatic rotation |
 | `--log-max-bytes <N>` | Rotate log file after `N` bytes (default: `1048576` = 1 MiB, keeps 1 backup `.1`) |
 | `--version`, `-V` | Show version information |
 
-> **Single-instance guard**: `chordis-bridge` holds an advisory `flock` lock (`~/Library/Caches/chordis-bridge/chordis-bridge.lock`). Starting a second instance while one is already running exits cleanly with an error message showing the active PID.
+> **Single-instance guard**: `chordis-bridge` holds an advisory `flock` lock (`~/Library/Caches/chordis-bridge/chordis-bridge.lock`). Starting a second instance while one is already running exits cleanly with an error message showing the active PID. One-shot commands (`--list-input-sources`, `--generate-config`, `--write-config`) do not acquire the lock.
 
 ## Auto-Start at Login (macOS LaunchAgent)
 
@@ -127,28 +152,50 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 
 | Title | Meaning |
 | :-: | --- |
-| `Cあ` | Keyboard(s) ready, Chordis mode, IME ON (kana) |
-| `CA` | Keyboard(s) ready, Chordis mode, IME OFF (ASCII) |
-| `Rあ` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), IME ON (kana) |
-| `RA` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), IME OFF (ASCII) |
+| `C<badge>` | Keyboard(s) ready, Chordis mode, active source badge (e.g. `CA`, `Cあ`, `Cア`, `C한`, `C?`) |
+| `R<badge>` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), active source badge (e.g. `RA`, `Rあ`) |
 | `C·` | No Chordis host-sync keyboards connected |
 | `C⏸` | Paused (`BYE` sent; keyboard operates in manual mode) |
-| `C!` | Protocol version mismatch on a connected keyboard |
+| `C!` | Protocol version mismatch on a connected keyboard (including v1 firmware) |
 
 ## Configuration (`~/.config/chordis-bridge/config.toml`)
 
-Use **Copy Current Input Source ID** from the menu bar to inspect the exact macOS Input Source ID (for Google Japanese Input, azooKey, Kawasemi, ATOK, etc.) and override whether IME is treated as ON (`true`) or OFF (`false`):
+`chordis-bridge` maps each macOS Input Source ID to a numeric protocol ID (`0..=254`). Any active OS input source not listed in `slots` is reported as `0xFF` (unmapped).
+
+- **Auto-generation**: When `[[input_sources.slots]]` is omitted, `chordis-bridge` automatically enumerates all enabled & selectable macOS keyboard input sources at runtime (and follows macOS System Settings changes).
+  - Auto-assigned order (language-agnostic, no sources dropped):
+    1. OS primary ASCII-capable input source (`TISCopyCurrentASCIICapableKeyboardInputSource`)
+    2. Representative sources in OS preferred-language order (`Locale.preferredLanguages`)
+    3. All remaining enabled & selectable sources sorted by OS `source_id`
+- **Pinning & reordering IDs**: Because macOS does not define a canonical order for all input sources, generate `config.toml` with `--write-config` (or **Generate Config from Input Sources** / **Open Config File...** in the menu bar) and edit `id` values to match your keyboard keymap/firmware:
 
 ```toml
 disable_chord_layer = false
 
-[input_sources.overrides]
-"com.google.inputmethod.Japanese.base" = true
-"com.google.inputmethod.Japanese.Roman" = false
+[[input_sources.slots]]
+id = 0
+badge = "A"
+source_id = "com.apple.keylayout.ABC" # ABC
+
+[[input_sources.slots]]
+id = 1
+badge = "あ"
+source_id = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese" # ひらがな
+
+[[input_sources.slots]]
+id = 2
+badge = "ア"
+source_id = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese.Katakana" # カタカナ
+
+[[input_sources.slots]]
+id = 3
+badge = "한"
+source_id = "com.apple.inputmethod.Korean.2SetKorean" # 2-Set Korean
 ```
+
+Optionally, `match_ids = [...]` can be added to any slot if you want multiple macOS Input Source IDs to report the same numeric ID.
 
 ## Firmware Setup Notes
 
-- **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (or `CONFIG_ZMK_CHORDIS_HOST_SYNC=y`) on the central build and set `chord-input-layer = <...>;` on `&cdis_config`.
-- **Normal-layout keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=n`)**: Enable `chordis-host-sync-hid` without `chord-input-layer` to receive true IME state sync, default-layer `auto-off-keys`, and `zmk_chordis_ime_state_changed` events.
+- **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (protocol v2) on the central build and map numeric source IDs (`0..=254`) to layers/behaviors as needed.
 - **BLE GATT cache on macOS**: For already-paired BLE keyboards, toggle Bluetooth OFF/ON (or re-pair once) after flashing so macOS discovers the second HIDS (`0xFF9C`).

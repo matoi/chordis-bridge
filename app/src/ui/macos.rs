@@ -1,9 +1,11 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::process::Command as ProcessCommand;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chordis_bridge_core::{BridgeStatus, Config, SessionPhase};
+use chordis_bridge_core::{BridgeStatus, Config, InputSourceSlot, SessionPhase};
+use chordis_bridge_protocol::SOURCE_ID_UNMAPPED;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -14,11 +16,13 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSNotification, NSObject, NSString, NSTimer};
 
-use crate::ime::macos::{current_input_source, DistributedImeObserver};
+use crate::ime::macos::{
+    collect_os_input_source_context, current_input_source, DistributedImeObserver,
+};
 use crate::ime::ImeTrigger;
 use crate::launch_agent::macos as launch_agent;
 use crate::log;
-use crate::runtime::BridgeRuntime;
+use crate::runtime::{format_source_id, BridgeRuntime};
 use crate::transport::macos::MacosHidTransport;
 use crate::transport::HidEvent;
 use crate::CliOptions;
@@ -56,7 +60,18 @@ impl AppState {
             return;
         };
         let status = self.runtime.status();
-        update_status_item(self.mtm, status_item, target, &status);
+        let slots = self.runtime.effective_slots();
+        let using_auto = self.runtime.using_auto_slots();
+        let names = self.runtime.os_localized_names();
+        update_status_item(
+            self.mtm,
+            status_item,
+            target,
+            &status,
+            slots,
+            using_auto,
+            &names,
+        );
     }
 }
 
@@ -136,9 +151,9 @@ define_class!(
         fn on_copy_input_source_id(&self, _sender: Option<&AnyObject>) {
             let id = {
                 let state = self.ivars().state.borrow();
-                current_input_source(state.runtime.config())
-                    .map(|s| s.id)
-                    .or_else(|| state.runtime.status().current_ime.map(|s| s.id))
+                current_input_source(state.runtime.effective_slots())
+                    .map(|s| s.os_source_id)
+                    .or_else(|| state.runtime.status().current_ime.map(|s| s.os_source_id))
             };
             if let Some(id) = id {
                 let pasteboard = NSPasteboard::generalPasteboard();
@@ -177,11 +192,39 @@ define_class!(
             self.ivars().state.borrow().refresh_ui(self);
         }
 
+        #[unsafe(method(onGenerateConfig:))]
+        fn on_generate_config(&self, _sender: Option<&AnyObject>) {
+            let os_ctx = collect_os_input_source_context();
+            let generated_path = {
+                let mut state = self.ivars().state.borrow_mut();
+                match state.runtime.generate_and_save_config(os_ctx) {
+                    Ok(path) => Some(path),
+                    Err(err) => {
+                        log::info(&err);
+                        None
+                    }
+                }
+            };
+            if let Some(path) = generated_path {
+                self.handle_ime_trigger(ImeTrigger::ForceResync("config-generated"));
+                let _ = ProcessCommand::new("/usr/bin/open").arg(&path).spawn();
+            }
+        }
+
         #[unsafe(method(onOpenConfig:))]
         fn on_open_config(&self, _sender: Option<&AnyObject>) {
-            let path = self.ivars().state.borrow().runtime.config_path().cloned();
+            let (path, initial_slots, names) = {
+                let mut state = self.ivars().state.borrow_mut();
+                let os_ctx = collect_os_input_source_context();
+                state.runtime.refresh_os_context(os_ctx);
+                (
+                    state.runtime.config_path().cloned(),
+                    state.runtime.effective_slots().to_vec(),
+                    state.runtime.os_localized_names(),
+                )
+            };
             if let Some(path) = path {
-                if let Err(err) = Config::ensure_template_exists(&path) {
+                if let Err(err) = Config::ensure_exists_with_slots(&path, &initial_slots, &names) {
                     log::info(&format!("failed to create config file: {err}"));
                     return;
                 }
@@ -193,6 +236,8 @@ define_class!(
         fn on_reload_config(&self, _sender: Option<&AnyObject>) {
             {
                 let mut state = self.ivars().state.borrow_mut();
+                let os_ctx = collect_os_input_source_context();
+                state.runtime.refresh_os_context(os_ctx);
                 let AppState {
                     runtime, transport, ..
                 } = &mut *state;
@@ -219,10 +264,14 @@ impl BridgeTarget {
     fn handle_ime_trigger(&self, trigger: ImeTrigger) {
         {
             let mut state = self.ivars().state.borrow_mut();
+            if matches!(trigger, ImeTrigger::EnabledSourcesChanged) {
+                let os_ctx = collect_os_input_source_context();
+                state.runtime.refresh_os_context(os_ctx);
+            }
             let AppState {
                 runtime, transport, ..
             } = &mut *state;
-            if let Some(snapshot) = current_input_source(runtime.config()) {
+            if let Some(snapshot) = current_input_source(runtime.effective_slots()) {
                 if let Some(transport) = transport.as_ref() {
                     runtime.handle_ime(trigger, snapshot, transport);
                 }
@@ -278,8 +327,9 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         NSApplicationActivationPolicy::Accessory
     });
 
-    let mut runtime = BridgeRuntime::new(opts.config_path, opts.disable_chord_layer);
-    if let Some(initial) = current_input_source(runtime.config()) {
+    let os_ctx = collect_os_input_source_context();
+    let mut runtime = BridgeRuntime::new(opts.config_path, opts.disable_chord_layer, os_ctx);
+    if let Some(initial) = current_input_source(runtime.effective_slots()) {
         runtime.set_initial_ime(initial);
     }
 
@@ -359,6 +409,9 @@ fn update_status_item(
     status_item: &NSStatusItem,
     target: &BridgeTarget,
     status: &BridgeStatus,
+    slots: &[InputSourceSlot],
+    using_auto: bool,
+    localized_names: &BTreeMap<String, String>,
 ) {
     let any_mismatch = status
         .sessions
@@ -370,48 +423,82 @@ fn update_status_item(
         .filter(|s| s.phase == SessionPhase::Ready)
         .count();
 
-    let ime_on = status.current_ime.as_ref().is_some_and(|i| i.chord_on);
+    let badge = status
+        .current_ime
+        .as_ref()
+        .map(|i| i.badge.as_str())
+        .unwrap_or("?");
     let title = if status.paused {
-        "C⏸"
+        "C⏸".to_string()
     } else if any_mismatch {
-        "C!"
+        "C!".to_string()
     } else if ready_count == 0 {
-        "C·"
+        "C·".to_string()
     } else if status.chord_layer_disabled {
-        if ime_on { "Rあ" } else { "RA" }
-    } else if ime_on {
-        "Cあ"
+        format!("R{badge}")
     } else {
-        "CA"
+        format!("C{badge}")
     };
 
     if let Some(button) = status_item.button(mtm) {
-        button.setTitle(&NSString::from_str(title));
+        button.setTitle(&NSString::from_str(&title));
     }
 
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
 
-    // IME status section
-    let ime_label = match &status.current_ime {
+    // Current input source section
+    let source_label = match &status.current_ime {
         Some(ime) => {
-            let mode = if ime.chord_on { "ON (かな)" } else { "OFF (ASCII)" };
+            let id_text = format_source_id(ime.source_id);
             let suffix = if status.chord_layer_disabled {
                 " [Chord OFF]"
             } else {
                 ""
             };
             match &ime.localized_name {
-                Some(loc) if !loc.is_empty() => format!("IME: {mode} — {loc}{suffix}"),
-                _ => format!("IME: {mode}{suffix}"),
+                Some(loc) if !loc.is_empty() => {
+                    format!("Source: {id_text} [{}] — {loc}{suffix}", ime.badge)
+                }
+                _ => format!("Source: {id_text} [{}]{suffix}", ime.badge),
             }
         }
-        None => "IME: (unknown)".to_string(),
+        None => "Source: (unknown)".to_string(),
     };
-    menu.addItem(&disabled_item(mtm, &ime_label));
+    menu.addItem(&disabled_item(mtm, &source_label));
 
     if let Some(ime) = &status.current_ime {
-        menu.addItem(&disabled_item(mtm, &format!("ID: {}", ime.id)));
+        menu.addItem(&disabled_item(mtm, &format!("ID: {}", ime.os_source_id)));
+    }
+
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+    // Mapped input source slots section
+    let mode_tag = if using_auto { "auto" } else { "config" };
+    menu.addItem(&disabled_item(
+        mtm,
+        &format!("Input Sources ({}, {mode_tag})", slots.len()),
+    ));
+    let active_slot_id = status.current_ime.as_ref().map(|i| i.source_id);
+    if slots.is_empty() {
+        menu.addItem(&disabled_item(mtm, "  (No enabled input sources)"));
+    } else {
+        for slot in slots {
+            let marker = if active_slot_id == Some(slot.id) {
+                "●"
+            } else {
+                " "
+            };
+            let slot_badge = slot.badge.as_deref().unwrap_or("?");
+            let display_name = localized_names
+                .get(&slot.source_id)
+                .map(String::as_str)
+                .unwrap_or(slot.source_id.as_str());
+            menu.addItem(&disabled_item(
+                mtm,
+                &format!("  {marker} #{} [{slot_badge}] {display_name}", slot.id),
+            ));
+        }
     }
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -480,6 +567,12 @@ fn update_status_item(
     ));
     menu.addItem(&action_item(
         mtm,
+        "Generate Config from Input Sources",
+        sel!(onGenerateConfig:),
+        target,
+    ));
+    menu.addItem(&action_item(
+        mtm,
         "Open Config File...",
         sel!(onOpenConfig:),
         target,
@@ -508,16 +601,15 @@ fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
     match session.phase {
         SessionPhase::Ready => {
             if let Some(ack) = session.last_ack {
-                let state = if ack.flags.layer_suppressed {
-                    if ack.flags.ime_on {
-                        "IME:ON · default"
-                    } else {
-                        "IME:OFF · default"
-                    }
-                } else if ack.state_on {
-                    "ON"
+                let id_str = if ack.source_id == SOURCE_ID_UNMAPPED {
+                    "unmapped".to_string()
                 } else {
-                    "OFF"
+                    format!("#{}", ack.source_id)
+                };
+                let state = if ack.flags.layer_suppressed {
+                    format!("{id_str} · default")
+                } else {
+                    id_str
                 };
                 let mut extras = Vec::new();
                 if !ack.flags.me {

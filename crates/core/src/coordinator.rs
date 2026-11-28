@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use chordis_bridge_protocol::{Ack, Command, ErrCode, Response, REPORT_SIZE};
+use chordis_bridge_protocol::{Ack, Command, ErrCode, Response, REPORT_SIZE, SOURCE_ID_UNMAPPED};
 
 use crate::ime::ImeSnapshot;
 
@@ -48,7 +48,7 @@ impl Action {
 pub enum SessionPhase {
     /// Waiting for `QUERY -> ACK` handshake verification (retries on BLE startup delay).
     Probing,
-    /// Handshake verified; actively synchronizing IME updates.
+    /// Handshake verified; actively synchronizing input source ID updates.
     Ready,
     /// Firmware reported `ERR(BadHeaderOrVersion)`; halted to prevent infinite retries.
     VersionMismatch { firmware_version: u8 },
@@ -75,14 +75,14 @@ pub struct BridgeStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SyncPayload {
-    ime_on: bool,
+    source_id: u8,
     suppress_layer: bool,
 }
 
 impl SyncPayload {
     fn into_command(self) -> Command {
-        Command::Ime {
-            on: self.ime_on,
+        Command::Source {
+            source_id: self.source_id,
             suppress_layer: self.suppress_layer,
         }
     }
@@ -98,7 +98,7 @@ struct Session {
     info: DeviceInfo,
     phase: SessionPhase,
     in_flight: Option<InFlight>,
-    /// Coalesced latest `(ime_on, suppress_layer)` waiting to be sent once `in_flight` completes.
+    /// Coalesced latest `(source_id, suppress_layer)` waiting to be sent once `in_flight` completes.
     pending_sync: Option<SyncPayload>,
     /// Earliest timestamp (`now_ms`) when the next `QUERY` retry or `BUSY` retry may be sent.
     retry_at_ms: Option<u64>,
@@ -141,7 +141,7 @@ impl Session {
             return None;
         }
         if self.in_flight.is_some() || self.retry_at_ms.is_some() {
-            // Coalesce: keep only the latest (ime_on, suppress_layer) while waiting for ACK or BUSY backoff.
+            // Coalesce: keep only the latest (source_id, suppress_layer) while waiting for ACK or BUSY backoff.
             self.pending_sync = Some(payload);
             None
         } else {
@@ -168,11 +168,10 @@ impl Session {
     }
 }
 
-/// Transport-agnostic multi-keyboard Host IME Sync coordinator (S2 model).
+/// Transport-agnostic multi-keyboard Host Input Source Sync coordinator (v2, S2 unidirectional model).
 ///
-/// Always transmits the true OS `ime_on` state together with the independent
-/// `suppress_layer` flag (mandatory on connect, config change, and resync;
-/// also carried on every IME-change packet as a zero-overhead failsafe).
+/// Always transmits the resolved numeric `source_id` (`0..=254` or `0xFF`) together with
+/// the independent `suppress_layer` flag.
 pub struct Coordinator {
     sessions: BTreeMap<DeviceId, Session>,
     current_ime: Option<ImeSnapshot>,
@@ -204,12 +203,12 @@ impl Coordinator {
 
     fn current_payload(&self) -> Option<SyncPayload> {
         self.current_ime.as_ref().map(|ime| SyncPayload {
-            ime_on: ime.chord_on,
+            source_id: ime.source_id,
             suppress_layer: self.chord_layer_disabled,
         })
     }
 
-    /// Enable or disable suppressing the Chord Input layer (`true` = sync true `ime_on`
+    /// Enable or disable suppressing the Chord Input layer (`true` = sync true `source_id`
     /// while keeping the keyboard on the default layout). Immediately broadcasts the
     /// updated flag to all `Ready` keyboards.
     pub fn set_chord_layer_disabled(&mut self, disabled: bool, now_ms: u64) -> Vec<Action> {
@@ -221,7 +220,10 @@ impl Coordinator {
             return Vec::new();
         }
         let payload = SyncPayload {
-            ime_on: self.current_ime.as_ref().is_some_and(|i| i.chord_on),
+            source_id: self
+                .current_ime
+                .as_ref()
+                .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
             suppress_layer: disabled,
         };
         self.broadcast_sync(payload, now_ms)
@@ -299,7 +301,7 @@ impl Coordinator {
                         if matches!(completed.map(|f| f.command), Some(Command::Query)) {
                             session.phase = SessionPhase::Ready;
                             session.probe_attempts = 0;
-                            // Mandatory on connect: atomically sync true ime_on + suppress_layer.
+                            // Mandatory on connect: atomically sync current source_id + suppress_layer.
                             if let Some(p) = payload {
                                 if let Some(action) = session.queue_sync(p, now_ms) {
                                     actions.push(action);
@@ -361,16 +363,14 @@ impl Coordinator {
         actions
     }
 
-    /// Handle a normal OS IME change notification (differential on true OS `ime_on`).
-    /// Always carries `suppress_layer` in byte 5 as a failsafe so normal-layout
-    /// keyboards receive real-time IME state updates while staying on default layer.
+    /// Handle a normal OS input source change notification (differential on `source_id`).
     pub fn on_ime_changed(&mut self, snapshot: ImeSnapshot, now_ms: u64) -> Vec<Action> {
         let changed = self
             .current_ime
             .as_ref()
-            .map(|prev| prev.chord_on != snapshot.chord_on)
+            .map(|prev| prev.source_id != snapshot.source_id)
             .unwrap_or(true);
-        let ime_on = snapshot.chord_on;
+        let source_id = snapshot.source_id;
         self.current_ime = Some(snapshot);
 
         if self.paused || !changed {
@@ -379,19 +379,19 @@ impl Coordinator {
 
         self.broadcast_sync(
             SyncPayload {
-                ime_on,
+                source_id,
                 suppress_layer: self.chord_layer_disabled,
             },
             now_ms,
         )
     }
 
-    /// Unconditionally broadcast `(ime_on, suppress_layer)` to all `Ready` sessions
-    /// (even if unchanged). Used on app switch, wake, screen unlock, and manual Sync Now.
+    /// Unconditionally broadcast `(source_id, suppress_layer)` to all `Ready` sessions
+    /// (even if unchanged). Used on app switch, wake, screen unlock, config reload, and manual Sync Now.
     /// Also nudges any `Probing` session waiting on retry backoff to probe immediately.
     pub fn on_force_resync(&mut self, snapshot: ImeSnapshot, now_ms: u64) -> Vec<Action> {
         let payload = SyncPayload {
-            ime_on: snapshot.chord_on,
+            source_id: snapshot.source_id,
             suppress_layer: self.chord_layer_disabled,
         };
         self.current_ime = Some(snapshot);
@@ -481,7 +481,7 @@ impl Coordinator {
         actions
     }
 
-    /// Resume synchronization from paused state: re-runs `QUERY -> IME(state, flags)`
+    /// Resume synchronization from paused state: re-runs `QUERY -> SOURCE(id, flags)`
     /// for all paused sessions.
     pub fn resume(&mut self, now_ms: u64) -> Vec<Action> {
         if !self.paused {
@@ -542,93 +542,133 @@ mod tests {
         }
     }
 
-    fn ime(on: bool) -> ImeSnapshot {
+    fn snap(source_id: u8) -> ImeSnapshot {
+        let (os_source_id, badge) = match source_id {
+            0 => ("com.apple.keylayout.ABC", "A"),
+            1 => ("com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese", "あ"),
+            2 => ("com.apple.inputmethod.Korean.2SetKorean", "한"),
+            SOURCE_ID_UNMAPPED => ("com.example.Unknown", "?"),
+            _ => ("com.example.Other", "X"),
+        };
         ImeSnapshot {
-            id: if on {
-                "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese".to_string()
-            } else {
-                "com.apple.keylayout.ABC".to_string()
-            },
+            os_source_id: os_source_id.to_string(),
             localized_name: None,
-            chord_on: on,
+            source_id,
+            badge: badge.to_string(),
         }
     }
 
-    fn cmd_ime(on: bool, suppress_layer: bool) -> Command {
-        Command::Ime { on, suppress_layer }
+    fn cmd_source(source_id: u8, suppress_layer: bool) -> Command {
+        Command::Source {
+            source_id,
+            suppress_layer,
+        }
     }
 
-    fn ack(state_on: bool, sender: Sender) -> Response {
+    fn ack(source_id: u8, sender: Sender) -> Response {
         Response::Ack(Ack {
             version: VERSION,
-            state_on,
+            source_id,
             flags: AckFlags {
                 me: true,
                 pt_word: false,
                 pending_off: false,
-                ime_on: state_on,
                 layer_suppressed: false,
-                raw: if state_on { 0x09 } else { 0x01 },
+                raw: 0x01,
             },
             sender,
         })
     }
 
     #[test]
-    fn handshake_sends_query_then_initial_ime() {
-        let mut coord = Coordinator::new(Some(ime(true)));
+    fn handshake_sends_query_then_initial_source_id() {
+        let mut coord = Coordinator::new(Some(snap(2)));
         let actions = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 100);
         assert_eq!(actions, vec![Action::send(DeviceId(1), Command::Query)]);
         assert_eq!(coord.status().sessions[0].phase, SessionPhase::Probing);
 
-        let actions = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 110);
-        assert_eq!(actions, vec![Action::send(DeviceId(1), cmd_ime(true, false))]);
+        let actions = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 110);
+        assert_eq!(actions, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
         assert_eq!(coord.status().sessions[0].phase, SessionPhase::Ready);
 
         // ACK completes in-flight command without extra traffic.
-        let actions = coord.on_response(DeviceId(1), ack(true, Sender::Usb), 120);
+        let actions = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 120);
         assert!(actions.is_empty());
     }
 
     #[test]
-    fn coalesces_rapid_ime_and_suppress_changes_while_waiting_for_ack() {
-        let mut coord = Coordinator::new(Some(ime(false)));
+    fn syncs_three_or_more_sources_and_unmapped_differentially() {
+        let mut coord = Coordinator::new(Some(snap(0)));
+        let _ = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 0);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
+
+        // 0 -> 1
+        assert_eq!(
+            coord.on_ime_changed(snap(1), 30),
+            vec![Action::send(DeviceId(1), cmd_source(1, false))]
+        );
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 35);
+
+        // 1 -> 2
+        assert_eq!(
+            coord.on_ime_changed(snap(2), 40),
+            vec![Action::send(DeviceId(1), cmd_source(2, false))]
+        );
+        let _ = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 45);
+
+        // 2 -> 2 (no-op)
+        assert!(coord.on_ime_changed(snap(2), 50).is_empty());
+
+        // 2 -> unmapped (0xFF)
+        assert_eq!(
+            coord.on_ime_changed(snap(SOURCE_ID_UNMAPPED), 60),
+            vec![Action::send(
+                DeviceId(1),
+                cmd_source(SOURCE_ID_UNMAPPED, false)
+            )]
+        );
+    }
+
+    #[test]
+    fn coalesces_rapid_source_and_suppress_changes_while_waiting_for_ack() {
+        let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KobitoKey", "BLE"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Ble(0)), 10);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Ble(0)), 20);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Ble(0)), 10);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Ble(0)), 20);
 
         // First change sends immediately.
-        let a1 = coord.on_ime_changed(ime(true), 100);
-        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_ime(true, false))]);
+        let a1 = coord.on_ime_changed(snap(1), 100);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
 
         // Rapid flips + suppress toggle while in-flight coalesce down to the latest pair.
-        assert!(coord.on_ime_changed(ime(false), 105).is_empty());
+        assert!(coord.on_ime_changed(snap(2), 105).is_empty());
         assert!(coord.set_chord_layer_disabled(true, 108).is_empty());
-        assert!(coord.on_ime_changed(ime(true), 110).is_empty());
+        assert!(coord.on_ime_changed(snap(3), 110).is_empty());
 
-        // When ACK arrives, only the final (ime_on=true, suppress_layer=true) is flushed.
-        let a2 = coord.on_response(DeviceId(1), ack(true, Sender::Ble(0)), 130);
-        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_ime(true, true))]);
+        // When ACK arrives, only the final (source_id=3, suppress_layer=true) is flushed.
+        let a2 = coord.on_response(DeviceId(1), ack(1, Sender::Ble(0)), 130);
+        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(3, true))]);
     }
 
     #[test]
     fn differential_vs_force_resync() {
-        let mut coord = Coordinator::new(Some(ime(false)));
+        let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 20);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
 
-        // Same logical IME state via normal TIS change sends nothing.
-        assert!(coord.on_ime_changed(ime(false), 100).is_empty());
+        // Same logical source ID via normal TIS change sends nothing.
+        assert!(coord.on_ime_changed(snap(0), 100).is_empty());
 
-        // Force resync (app switch / wake / unlock) unconditionally sends IME.
-        let a = coord.on_force_resync(ime(false), 200);
-        assert_eq!(a, vec![Action::send(DeviceId(1), cmd_ime(false, false))]);
+        // Force resync unconditionally sends SOURCE.
+        let a = coord.on_force_resync(snap(0), 200);
+        assert_eq!(a, vec![Action::send(DeviceId(1), cmd_source(0, false))]);
     }
 
     #[test]
     fn ble_initial_query_timeout_retries_with_backoff() {
-        let mut coord = Coordinator::new(Some(ime(true)));
+        let mut coord = Coordinator::new(Some(snap(1)));
         let _ = coord.on_device_attached(dev(1, "roBa", "BLE"), 0);
 
         assert!(coord.tick(1_499).is_empty());
@@ -638,19 +678,19 @@ mod tests {
         let retry = coord.tick(3_500);
         assert_eq!(retry, vec![Action::send(DeviceId(1), Command::Query)]);
 
-        let a = coord.on_response(DeviceId(1), ack(false, Sender::Ble(1)), 3_520);
-        assert_eq!(a, vec![Action::send(DeviceId(1), cmd_ime(true, false))]);
+        let a = coord.on_response(DeviceId(1), ack(0, Sender::Ble(1)), 3_520);
+        assert_eq!(a, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
         assert_eq!(coord.status().sessions[0].phase, SessionPhase::Ready);
     }
 
     #[test]
-    fn version_mismatch_halts_without_infinite_retry() {
-        let mut coord = Coordinator::new(Some(ime(true)));
-        let _ = coord.on_device_attached(dev(1, "FutureKB", "USB"), 0);
+    fn v1_firmware_version_mismatch_halts_without_infinite_retry() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "LegacyV1KB", "USB"), 0);
 
         let err = Response::Err(ErrResponse {
-            version: 2,
-            state_on: false,
+            version: 1,
+            source_id: 0,
             code: ErrCode::BadHeaderOrVersion,
             sender: Sender::Usb,
         });
@@ -658,51 +698,51 @@ mod tests {
         assert_eq!(
             coord.status().sessions[0].phase,
             SessionPhase::VersionMismatch {
-                firmware_version: 2
+                firmware_version: 1
             }
         );
 
         assert!(coord.tick(60_000).is_empty());
-        assert!(coord.on_ime_changed(ime(false), 60_100).is_empty());
-        assert!(coord.on_force_resync(ime(true), 60_200).is_empty());
+        assert!(coord.on_ime_changed(snap(0), 60_100).is_empty());
+        assert!(coord.on_force_resync(snap(1), 60_200).is_empty());
         assert!(coord.pause(60_300).is_empty());
         assert!(coord.resume(60_400).is_empty());
     }
 
     #[test]
     fn pause_sends_bye_and_resume_reprobes() {
-        let mut coord = Coordinator::new(Some(ime(true)));
+        let mut coord = Coordinator::new(Some(snap(1)));
         let _ = coord.on_device_attached(dev(1, "KB1", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(true, Sender::Usb), 20);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
 
         let bye = coord.pause(100);
         assert_eq!(bye, vec![Action::send(DeviceId(1), Command::Bye)]);
         assert!(coord.is_paused());
 
-        assert!(coord.on_ime_changed(ime(false), 150).is_empty());
+        assert!(coord.on_ime_changed(snap(2), 150).is_empty());
 
         let q = coord.resume(200);
         assert_eq!(q, vec![Action::send(DeviceId(1), Command::Query)]);
-        let sync = coord.on_response(DeviceId(1), ack(true, Sender::Usb), 210);
-        assert_eq!(sync, vec![Action::send(DeviceId(1), cmd_ime(false, false))]);
+        let sync = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 210);
+        assert_eq!(sync, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
     }
 
     #[test]
     fn multiple_keyboards_are_independent() {
-        let mut coord = Coordinator::new(Some(ime(false)));
+        let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
         let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 0);
 
-        let a1 = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
-        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_ime(false, false))]);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 20);
+        let a1 = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(0, false))]);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
 
-        let a2 = coord.on_ime_changed(ime(true), 50);
-        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_ime(true, false))]);
+        let a2 = coord.on_ime_changed(snap(2), 50);
+        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
 
-        let a3 = coord.on_response(DeviceId(2), ack(false, Sender::Ble(0)), 80);
-        assert_eq!(a3, vec![Action::send(DeviceId(2), cmd_ime(true, false))]);
+        let a3 = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 80);
+        assert_eq!(a3, vec![Action::send(DeviceId(2), cmd_source(2, false))]);
 
         coord.on_device_detached(DeviceId(1));
         assert_eq!(coord.status().sessions.len(), 1);
@@ -710,60 +750,52 @@ mod tests {
     }
 
     #[test]
-    fn err_busy_retries_latest_ime_after_short_backoff() {
-        let mut coord = Coordinator::new(Some(ime(false)));
+    fn err_busy_retries_latest_source_after_short_backoff() {
+        let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KB", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 20);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
 
-        let _ = coord.on_ime_changed(ime(true), 100);
+        let _ = coord.on_ime_changed(snap(2), 100);
         let busy = Response::Err(ErrResponse {
             version: VERSION,
-            state_on: false,
+            source_id: 0,
             code: ErrCode::Busy,
             sender: Sender::Usb,
         });
         assert!(coord.on_response(DeviceId(1), busy, 110).is_empty());
         assert!(coord.tick(110 + BUSY_RETRY_MS - 1).is_empty());
         let retry = coord.tick(110 + BUSY_RETRY_MS);
-        assert_eq!(retry, vec![Action::send(DeviceId(1), cmd_ime(true, false))]);
+        assert_eq!(retry, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
     }
 
     #[test]
-    fn disable_chord_layer_syncs_true_ime_with_suppress_flag() {
-        let mut coord = Coordinator::new(Some(ime(true)));
+    fn disable_chord_layer_syncs_true_source_id_with_suppress_flag() {
+        let mut coord = Coordinator::new(Some(snap(1)));
         let _ = coord.on_device_attached(dev(1, "LiNEA40", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(true, Sender::Usb), 20);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
 
-        // Setting change (mandatory trigger): immediately sends (ime_on=true, suppress_layer=true).
         let a1 = coord.set_chord_layer_disabled(true, 100);
-        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_ime(true, true))]);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, true))]);
         assert!(coord.status().chord_layer_disabled);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 110);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
 
-        // Normal IME flips still sync TRUE ime_on with suppress_layer=true failsafe!
-        let a2 = coord.on_ime_changed(ime(false), 120);
-        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_ime(false, true))]);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 125);
+        let a2 = coord.on_ime_changed(snap(2), 120);
+        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(2, true))]);
+        let _ = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 125);
 
-        let a3 = coord.on_ime_changed(ime(true), 130);
-        assert_eq!(a3, vec![Action::send(DeviceId(1), cmd_ime(true, true))]);
-        let _ = coord.on_response(DeviceId(1), ack(false, Sender::Usb), 135);
-
-        // Newly attached keyboard (mandatory connect trigger) receives (ime_on=true, suppress_layer=true).
         let _ = coord.on_device_attached(dev(2, "KobitoKey", "BLE"), 200);
-        let a4 = coord.on_response(DeviceId(2), ack(false, Sender::Ble(0)), 210);
-        assert_eq!(a4, vec![Action::send(DeviceId(2), cmd_ime(true, true))]);
-        let _ = coord.on_response(DeviceId(2), ack(false, Sender::Ble(0)), 220);
+        let a4 = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 210);
+        assert_eq!(a4, vec![Action::send(DeviceId(2), cmd_source(2, true))]);
+        let _ = coord.on_response(DeviceId(2), ack(2, Sender::Ble(0)), 220);
 
-        // Unchecking disable_chord_layer immediately restores (ime_on=true, suppress_layer=false).
         let a5 = coord.set_chord_layer_disabled(false, 300);
         assert_eq!(
             a5,
             vec![
-                Action::send(DeviceId(1), cmd_ime(true, false)),
-                Action::send(DeviceId(2), cmd_ime(true, false)),
+                Action::send(DeviceId(1), cmd_source(2, false)),
+                Action::send(DeviceId(2), cmd_source(2, false)),
             ]
         );
     }
