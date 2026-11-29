@@ -574,9 +574,16 @@ mod tests {
                 pt_word: false,
                 pending_off: false,
                 layer_suppressed: false,
-                raw: 0x01,
+                source_registered: true,
+                no_source_layers: false,
+                raw: 0x11,
             },
             sender,
+            active_layer: if source_id == 0 || source_id == SOURCE_ID_UNMAPPED {
+                0
+            } else {
+                1
+            },
         })
     }
 

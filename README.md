@@ -36,8 +36,9 @@ chordis-bridge/
   - `byte 5`: `flags` (`bit 0` = `REQ_FLAG_SUPPRESS_LAYER`)
 - **Keyboard → Host (`RSP_ACK = 0x01`)**:
   - `byte 4`: keyboard's current `source_id`
-  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`)
+  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`, `SOURCE_REGISTERED`, `NO_SOURCE_LAYERS`)
   - `byte 6`: `sender` (`USB` / `BLE#n`)
+  - `byte 7`: `active_layer` (`0` = default layer, `1..=254` = active non-default source layer)
 
 Input source switching itself stays on the OS/keyboard side (standard HID keys such as `LANG1`/`LANG2`, OS shortcuts, or IME shortcuts); `chordis-bridge` never switches OS input sources itself and only observes and broadcasts the resolved numeric ID.
 
@@ -153,6 +154,7 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 | Title | Meaning |
 | :-: | --- |
 | `C<badge>` | Keyboard(s) ready, Chordis mode, active source badge (e.g. `CA`, `Cあ`, `Cア`, `C한`, `C?`) |
+| `C<badge>!` | Active OS source ID is not configured on the connected keyboard (fell back to default layer `L0`; details shown in the menu) |
 | `R<badge>` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), active source badge (e.g. `RA`, `Rあ`) |
 | `C·` | No Chordis host-sync keyboards connected |
 | `C⏸` | Paused (`BYE` sent; keyboard operates in manual mode) |

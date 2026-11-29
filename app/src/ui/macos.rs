@@ -417,6 +417,10 @@ fn update_status_item(
         .sessions
         .iter()
         .any(|s| matches!(s.phase, SessionPhase::VersionMismatch { .. }));
+    let any_unregistered = status
+        .sessions
+        .iter()
+        .any(session_has_unregistered_source);
     let ready_count = status
         .sessions
         .iter()
@@ -436,6 +440,8 @@ fn update_status_item(
         "C·".to_string()
     } else if status.chord_layer_disabled {
         format!("R{badge}")
+    } else if any_unregistered {
+        format!("C{badge}!")
     } else {
         format!("C{badge}")
     };
@@ -469,6 +475,22 @@ fn update_status_item(
 
     if let Some(ime) = &status.current_ime {
         menu.addItem(&disabled_item(mtm, &format!("ID: {}", ime.os_source_id)));
+        if any_unregistered {
+            let warn = if ime.source_id == SOURCE_ID_UNMAPPED {
+                "⚠ Current OS input source is unmapped in chordis-bridge".to_string()
+            } else {
+                let name = ime
+                    .localized_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ime.os_source_id.as_str());
+                format!(
+                    "⚠ Source #{} ({name}) is not configured on keyboard",
+                    ime.source_id
+                )
+            };
+            menu.addItem(&disabled_item(mtm, &warn));
+        }
     }
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -596,6 +618,20 @@ fn update_status_item(
     status_item.setMenu(Some(&menu));
 }
 
+fn session_has_unregistered_source(session: &chordis_bridge_core::SessionStatus) -> bool {
+    if session.phase != SessionPhase::Ready {
+        return false;
+    }
+    let Some(ack) = session.last_ack else {
+        return false;
+    };
+    ack.flags.me
+        && !ack.flags.no_source_layers
+        && !ack.flags.layer_suppressed
+        && ack.source_id != 0
+        && !ack.flags.source_registered
+}
+
 fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
     let base = format!("{} [{}]", session.info.name, session.info.transport);
     match session.phase {
@@ -606,10 +642,14 @@ fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
                 } else {
                     format!("#{}", ack.source_id)
                 };
-                let state = if ack.flags.layer_suppressed {
+                let state = if ack.flags.no_source_layers {
+                    format!("{id_str} · no layers configured")
+                } else if ack.flags.layer_suppressed {
                     format!("{id_str} · default")
+                } else if ack.source_id != 0 && !ack.flags.source_registered {
+                    format!("⚠ {id_str} not on keyboard · L0")
                 } else {
-                    id_str
+                    format!("{id_str} · L{}", ack.active_layer)
                 };
                 let mut extras = Vec::new();
                 if !ack.flags.me {
@@ -621,11 +661,16 @@ fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
                 if ack.flags.pending_off {
                     extras.push("pending_off");
                 }
+                let bullet = if session_has_unregistered_source(session) {
+                    "⚠"
+                } else {
+                    "●"
+                };
                 if extras.is_empty() {
-                    format!("  ● {base} — {} · {state}", ack.sender)
+                    format!("  {bullet} {base} — {} · {state}", ack.sender)
                 } else {
                     format!(
-                        "  ● {base} — {} · {state} ({})",
+                        "  {bullet} {base} — {} · {state} ({})",
                         ack.sender,
                         extras.join(", ")
                     )
@@ -674,4 +719,86 @@ fn action_item(
     }
     item.setEnabled(true);
     item
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chordis_bridge_core::{DeviceId, DeviceInfo, SessionStatus};
+    use chordis_bridge_protocol::{Ack, AckFlags, Sender, VERSION};
+
+    fn mk_session(ack: Ack) -> SessionStatus {
+        SessionStatus {
+            info: DeviceInfo {
+                id: DeviceId(1),
+                name: "TestKB".to_string(),
+                transport: "USB".to_string(),
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            },
+            phase: SessionPhase::Ready,
+            last_ack: Some(ack),
+        }
+    }
+
+    #[test]
+    fn detects_unregistered_source_and_formats_session_lines() {
+        let registered = mk_session(Ack {
+            version: VERSION,
+            source_id: 1,
+            flags: AckFlags {
+                me: true,
+                source_registered: true,
+                ..Default::default()
+            },
+            sender: Sender::Usb,
+            active_layer: 1,
+        });
+        assert!(!session_has_unregistered_source(&registered));
+        assert!(format_session_line(&registered).contains("#1 · L1"));
+
+        let unreg = mk_session(Ack {
+            version: VERSION,
+            source_id: 2,
+            flags: AckFlags {
+                me: true,
+                source_registered: false,
+                ..Default::default()
+            },
+            sender: Sender::Usb,
+            active_layer: 0,
+        });
+        assert!(session_has_unregistered_source(&unreg));
+        let unreg_line = format_session_line(&unreg);
+        assert!(unreg_line.contains("⚠ #2 not on keyboard · L0"));
+
+        let no_layers = mk_session(Ack {
+            version: VERSION,
+            source_id: 2,
+            flags: AckFlags {
+                me: true,
+                layer_suppressed: true,
+                source_registered: false,
+                no_source_layers: true,
+                ..Default::default()
+            },
+            sender: Sender::Usb,
+            active_layer: 0,
+        });
+        assert!(!session_has_unregistered_source(&no_layers));
+        assert!(format_session_line(&no_layers).contains("no layers configured"));
+
+        let inactive = mk_session(Ack {
+            version: VERSION,
+            source_id: 2,
+            flags: AckFlags {
+                me: false,
+                source_registered: false,
+                ..Default::default()
+            },
+            sender: Sender::Ble(0),
+            active_layer: 0,
+        });
+        assert!(!session_has_unregistered_source(&inactive));
+    }
 }

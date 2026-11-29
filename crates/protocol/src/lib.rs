@@ -32,6 +32,8 @@ pub const FLAG_ME: u8 = 1 << 0;
 pub const FLAG_PT_WORD: u8 = 1 << 1;
 pub const FLAG_PENDING_OFF: u8 = 1 << 2;
 pub const FLAG_LAYER_SUPPRESSED: u8 = 1 << 3;
+pub const FLAG_SOURCE_REGISTERED: u8 = 1 << 4;
+pub const FLAG_NO_SOURCE_LAYERS: u8 = 1 << 5;
 
 pub const ERR_BAD_HEADER: u8 = 0x01;
 pub const ERR_BAD_CMD: u8 = 0x02;
@@ -91,6 +93,10 @@ pub struct AckFlags {
     pub pending_off: bool,
     /// Whether Chord Input layer activation is currently suppressed (or layer-less build).
     pub layer_suppressed: bool,
+    /// Whether the reported `source_id` is registered on the keyboard (`0` is always treated as registered).
+    pub source_registered: bool,
+    /// Whether the keyboard has zero non-default `zmk,chord-input-source` layers configured.
+    pub no_source_layers: bool,
     /// Raw byte value for diagnostics.
     pub raw: u8,
 }
@@ -102,6 +108,8 @@ impl AckFlags {
             pt_word: (raw & FLAG_PT_WORD) != 0,
             pending_off: (raw & FLAG_PENDING_OFF) != 0,
             layer_suppressed: (raw & FLAG_LAYER_SUPPRESSED) != 0,
+            source_registered: (raw & FLAG_SOURCE_REGISTERED) != 0,
+            no_source_layers: (raw & FLAG_NO_SOURCE_LAYERS) != 0,
             raw,
         }
     }
@@ -177,6 +185,8 @@ pub struct Ack {
     pub source_id: u8,
     pub flags: AckFlags,
     pub sender: Sender,
+    /// Currently active non-default source layer index on the keyboard (`0` = default layer).
+    pub active_layer: u8,
 }
 
 /// Decoded `ERR` payload.
@@ -237,6 +247,7 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
     let source_id = bytes[4];
     let detail = bytes[5];
     let sender = Sender::from_byte(bytes[6]);
+    let active_layer = bytes[7];
 
     // Allow ERR(BadHeaderOrVersion) to decode even if the firmware reports a different version (e.g. v1).
     if rsp_type == RSP_ERR {
@@ -258,6 +269,7 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
             source_id,
             flags: AckFlags::from_byte(detail),
             sender,
+            active_layer,
         })),
         other => Err(DecodeError::UnknownResponseType(other)),
     }
@@ -305,7 +317,7 @@ mod tests {
 
     #[test]
     fn decode_ack_usb_and_ble_flags() {
-        let raw = [0x43, 0x53, 0x02, 0x01, 0x03, 0x0D, 0x12, 0x00];
+        let raw = [0x43, 0x53, 0x02, 0x01, 0x03, 0x1D, 0x12, 0x02];
         let rsp = decode_response(&raw).expect("valid ack");
         assert_eq!(
             rsp,
@@ -317,16 +329,19 @@ mod tests {
                     pt_word: false,
                     pending_off: true,
                     layer_suppressed: true,
-                    raw: 0x0D,
+                    source_registered: true,
+                    no_source_layers: false,
+                    raw: 0x1D,
                 },
                 sender: Sender::Ble(2),
+                active_layer: 2,
             })
         );
     }
 
     #[test]
     fn decode_ack_with_leading_zero_report_id_and_unmapped_source() {
-        let raw = [0x00, 0x43, 0x53, 0x02, 0x01, 0xFF, 0x03, 0x00, 0x00];
+        let raw = [0x00, 0x43, 0x53, 0x02, 0x01, 0xFF, 0x23, 0x00, 0x00];
         let rsp = decode_response(&raw).expect("valid ack with report id 0");
         assert_eq!(
             rsp,
@@ -338,9 +353,12 @@ mod tests {
                     pt_word: true,
                     pending_off: false,
                     layer_suppressed: false,
-                    raw: 0x03,
+                    source_registered: false,
+                    no_source_layers: true,
+                    raw: 0x23,
                 },
                 sender: Sender::Usb,
+                active_layer: 0,
             })
         );
     }
