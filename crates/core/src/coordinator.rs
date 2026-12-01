@@ -168,10 +168,11 @@ impl Session {
     }
 }
 
-/// Transport-agnostic multi-keyboard Host Input Source Sync coordinator (v2, S2 unidirectional model).
+/// Transport-agnostic multi-keyboard Host Input Source Sync coordinator (v3, minimal bidirectional model).
 ///
 /// Always transmits the resolved numeric `source_id` (`0..=254` or `0xFF`) together with
-/// the independent `suppress_layer` flag.
+/// the independent `suppress_layer` flag, and responds to unsolicited keyboard `EVT` reports
+/// (`SYNC_REQ` liveness probes and `LAYER_MODE_CHANGED` standalone `&cdis_layer` toggles).
 pub struct Coordinator {
     sessions: BTreeMap<DeviceId, Session>,
     current_ime: Option<ImeSnapshot>,
@@ -271,7 +272,7 @@ impl Coordinator {
         session.schedule_probe_retry(now_ms);
     }
 
-    /// Process a decoded Input Report (`ACK` or `ERR`) from one keyboard interface.
+    /// Process a decoded Input Report (`ACK`, `EVT`, or `ERR`) from one keyboard interface.
     pub fn on_response(
         &mut self,
         id: DeviceId,
@@ -279,13 +280,13 @@ impl Coordinator {
         now_ms: u64,
     ) -> Vec<Action> {
         let payload = self.current_payload();
-        let Some(session) = self.sessions.get_mut(&id) else {
-            return Vec::new();
-        };
         let mut actions = Vec::new();
 
         match response {
             Response::Ack(ack) => {
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return Vec::new();
+                };
                 let completed = session.in_flight.take();
                 session.last_ack = Some(ack);
                 session.retry_at_ms = None;
@@ -319,7 +320,69 @@ impl Coordinator {
                     SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
                 }
             }
+            Response::Evt(evt) => {
+                if self.paused {
+                    return actions;
+                }
+                let phase = {
+                    let Some(session) = self.sessions.get_mut(&id) else {
+                        return Vec::new();
+                    };
+                    if matches!(
+                        session.phase,
+                        SessionPhase::VersionMismatch { .. } | SessionPhase::Paused
+                    ) {
+                        return actions;
+                    }
+                    // Record latest diagnostic snapshot without touching `in_flight`
+                    // because EVT is unsolicited and does not complete a pending command.
+                    session.last_ack = Some(evt);
+                    session.phase
+                };
+
+                match phase {
+                    SessionPhase::Ready => {
+                        if evt.flags.layer_mode_changed {
+                            let next_disabled = evt.flags.layer_suppressed;
+                            self.chord_layer_disabled = next_disabled;
+                            let sync_payload = SyncPayload {
+                                source_id: self
+                                    .current_ime
+                                    .as_ref()
+                                    .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
+                                suppress_layer: next_disabled,
+                            };
+                            actions.extend(self.broadcast_sync(sync_payload, now_ms));
+                        } else if evt.flags.sync_req {
+                            let sync_payload = SyncPayload {
+                                source_id: self
+                                    .current_ime
+                                    .as_ref()
+                                    .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
+                                suppress_layer: self.chord_layer_disabled,
+                            };
+                            if let Some(session) = self.sessions.get_mut(&id) {
+                                if let Some(action) = session.queue_sync(sync_payload, now_ms) {
+                                    actions.push(action);
+                                }
+                            }
+                        }
+                    }
+                    SessionPhase::Probing => {
+                        if let Some(session) = self.sessions.get_mut(&id) {
+                            if session.in_flight.is_none() {
+                                session.retry_at_ms = None;
+                                actions.push(session.send(Command::Query, now_ms));
+                            }
+                        }
+                    }
+                    SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                }
+            }
             Response::Err(err) => {
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return Vec::new();
+                };
                 session.in_flight = None;
                 match err.code {
                     ErrCode::BadHeaderOrVersion => {
@@ -576,10 +639,42 @@ mod tests {
                 layer_suppressed: false,
                 source_registered: true,
                 no_source_layers: false,
+                sync_req: false,
+                layer_mode_changed: false,
                 raw: 0x11,
             },
             sender,
             active_layer: if source_id == 0 || source_id == SOURCE_ID_UNMAPPED {
+                0
+            } else {
+                1
+            },
+        })
+    }
+
+    fn evt(
+        source_id: u8,
+        sender: Sender,
+        layer_suppressed: bool,
+        sync_req: bool,
+        layer_mode_changed: bool,
+    ) -> Response {
+        Response::Evt(Ack {
+            version: VERSION,
+            source_id,
+            flags: AckFlags {
+                me: true,
+                pt_word: false,
+                pending_off: false,
+                layer_suppressed,
+                source_registered: true,
+                no_source_layers: false,
+                sync_req,
+                layer_mode_changed,
+                raw: 0,
+            },
+            sender,
+            active_layer: if layer_suppressed || source_id == 0 {
                 0
             } else {
                 1
@@ -805,5 +900,94 @@ mod tests {
                 Action::send(DeviceId(2), cmd_source(2, false)),
             ]
         );
+    }
+
+    #[test]
+    fn evt_sync_req_replies_unconditionally_to_sender() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.set_chord_layer_disabled(true, 0);
+        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
+
+        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 30);
+        let _ = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 40);
+        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 50);
+
+        // Unsolicited SYNC_REQ from KB-USB replies with current (source_id=1, suppress=true)
+        // only to KB-USB, even though OS source_id did not change.
+        let reply = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, false), 100);
+        assert_eq!(reply, vec![Action::send(DeviceId(1), cmd_source(1, true))]);
+    }
+
+    #[test]
+    fn evt_layer_mode_changed_syncs_bridge_and_broadcasts_all_ready() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
+
+        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 30);
+        let _ = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 40);
+        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 50);
+
+        assert!(!coord.is_chord_layer_disabled());
+
+        // Keyboard toggled &cdis_layer DISABLE -> updates bridge state & broadcasts to all Ready devices.
+        let a1 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, true), 100);
+        assert!(coord.is_chord_layer_disabled());
+        assert_eq!(
+            a1,
+            vec![
+                Action::send(DeviceId(1), cmd_source(1, true)),
+                Action::send(DeviceId(2), cmd_source(1, true)),
+            ]
+        );
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
+        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 115);
+
+        // Keyboard toggled &cdis_layer ENABLE -> flips back to false.
+        let a2 = coord.on_response(DeviceId(2), evt(1, Sender::Ble(0), false, true, true), 200);
+        assert!(!coord.is_chord_layer_disabled());
+        assert_eq!(
+            a2,
+            vec![
+                Action::send(DeviceId(1), cmd_source(1, false)),
+                Action::send(DeviceId(2), cmd_source(1, false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn evt_while_in_flight_coalesces_without_clearing_in_flight_and_probing_nudges() {
+        let mut coord = Coordinator::new(Some(snap(0)));
+        let _ = coord.on_device_attached(dev(1, "KB", "USB"), 0);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
+        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
+
+        // Start an in-flight SOURCE 1.
+        let a1 = coord.on_ime_changed(snap(1), 100);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
+
+        // Unsolicited EVT(SYNC_REQ) arrives before ACK -> queued into pending_sync, not sent twice.
+        let a2 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, false, true, false), 105);
+        assert!(a2.is_empty());
+
+        // Once the ACK arrives, the queued SYNC_REQ reply is flushed.
+        let a3 = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
+        assert_eq!(a3, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
+
+        // Paused ignores EVT completely.
+        let _ = coord.pause(200);
+        let a4 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, true), 210);
+        assert!(a4.is_empty());
+        assert!(!coord.is_chord_layer_disabled());
+
+        // Probing device waiting in backoff gets nudged immediately on EVT.
+        let _ = coord.resume(300);
+        let _ = coord.on_device_attached(dev(2, "BLE-KB", "BLE"), 300);
+        coord.on_send_failed(DeviceId(2), 310); // now Probing with retry_at_ms scheduled
+        let a5 = coord.on_response(DeviceId(2), evt(0, Sender::Ble(0), false, true, false), 320);
+        assert_eq!(a5, vec![Action::send(DeviceId(2), Command::Query)]);
     }
 }

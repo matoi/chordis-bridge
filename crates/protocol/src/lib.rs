@@ -1,8 +1,11 @@
-//! 8-byte fixed binary protocol for Chordis Host Input Source Sync (v2, S2 unidirectional model).
+//! 8-byte fixed binary protocol for Chordis Host Input Source Sync (v3, minimal bidirectional model).
 //!
 //! Host -> Keyboard carries a compact numeric `source_id` (`0..=254`, or `0xFF` for unmapped)
 //! mapped on the host from OS input sources, plus request flags (`SUPPRESS_LAYER`).
-//! Protocol v1 firmware is intentionally rejected via `VERSION = 0x02` (`VersionMismatch`).
+//! Keyboard -> Host carries `ACK` / `ERR` replies plus unsolicited `EVT` notifications
+//! (`SYNC_REQ` for on-demand bridge liveness probing and `LAYER_MODE_CHANGED` for mirroring
+//! standalone `&cdis_layer` toggles).
+//! Protocol v1/v2 firmware is intentionally rejected via `VERSION = 0x03` (`VersionMismatch`).
 
 use core::fmt;
 
@@ -12,7 +15,7 @@ pub const USAGE_PAGE: u16 = 0xFF9C;
 pub const USAGE: u16 = 0x01;
 
 pub const MAGIC: [u8; 2] = [0x43, 0x53]; // "CS"
-pub const VERSION: u8 = 0x02;
+pub const VERSION: u8 = 0x03;
 
 /// Reserved `source_id` indicating the active OS input source is not mapped to any slot.
 pub const SOURCE_ID_UNMAPPED: u8 = 0xFF;
@@ -25,15 +28,18 @@ pub const CMD_BYE: u8 = 0x03;
 pub const REQ_FLAG_SUPPRESS_LAYER: u8 = 1 << 0;
 
 pub const RSP_ACK: u8 = 0x01;
+pub const RSP_EVT: u8 = 0x02;
 pub const RSP_ERR: u8 = 0xFF;
 
-/// Keyboard -> Host `ACK` flags (byte 5).
+/// Keyboard -> Host `ACK` / `EVT` shared flags (byte 5).
 pub const FLAG_ME: u8 = 1 << 0;
 pub const FLAG_PT_WORD: u8 = 1 << 1;
 pub const FLAG_PENDING_OFF: u8 = 1 << 2;
 pub const FLAG_LAYER_SUPPRESSED: u8 = 1 << 3;
 pub const FLAG_SOURCE_REGISTERED: u8 = 1 << 4;
 pub const FLAG_NO_SOURCE_LAYERS: u8 = 1 << 5;
+pub const FLAG_SYNC_REQ: u8 = 1 << 6;
+pub const FLAG_LAYER_MODE_CHANGED: u8 = 1 << 7;
 
 pub const ERR_BAD_HEADER: u8 = 0x01;
 pub const ERR_BAD_CMD: u8 = 0x02;
@@ -82,7 +88,7 @@ impl Command {
     }
 }
 
-/// Bit flags carried in byte 5 of an `ACK` response.
+/// Bit flags carried in byte 5 of an `ACK` or `EVT` report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AckFlags {
     /// Whether the sender endpoint is currently the keyboard's active output endpoint.
@@ -95,8 +101,12 @@ pub struct AckFlags {
     pub layer_suppressed: bool,
     /// Whether the reported `source_id` is registered on the keyboard (`0` is always treated as registered).
     pub source_registered: bool,
-    /// Whether the keyboard has zero non-default `zmk,chord-input-source` layers configured.
+    /// Whether the active profile on the keyboard has zero non-default `zmk,chord-input-source` layers configured.
     pub no_source_layers: bool,
+    /// `EVT` only: keyboard requests an unconditional `SOURCE` reply (on-demand liveness probe).
+    pub sync_req: bool,
+    /// `EVT` only: keyboard locally changed `layer_suppressed` via `&cdis_layer`.
+    pub layer_mode_changed: bool,
     /// Raw byte value for diagnostics.
     pub raw: u8,
 }
@@ -110,6 +120,8 @@ impl AckFlags {
             layer_suppressed: (raw & FLAG_LAYER_SUPPRESSED) != 0,
             source_registered: (raw & FLAG_SOURCE_REGISTERED) != 0,
             no_source_layers: (raw & FLAG_NO_SOURCE_LAYERS) != 0,
+            sync_req: (raw & FLAG_SYNC_REQ) != 0,
+            layer_mode_changed: (raw & FLAG_LAYER_MODE_CHANGED) != 0,
             raw,
         }
     }
@@ -198,10 +210,11 @@ pub struct ErrResponse {
     pub sender: Sender,
 }
 
-/// Keyboard -> Host response (8-byte Input Report).
+/// Keyboard -> Host report (8-byte Input Report).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Response {
     Ack(Ack),
+    Evt(Ack),
     Err(ErrResponse),
 }
 
@@ -271,6 +284,13 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
             sender,
             active_layer,
         })),
+        RSP_EVT => Ok(Response::Evt(Ack {
+            version,
+            source_id,
+            flags: AckFlags::from_byte(detail),
+            sender,
+            active_layer,
+        })),
         other => Err(DecodeError::UnknownResponseType(other)),
     }
 }
@@ -280,10 +300,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encode_commands_match_v2_spec() {
+    fn encode_commands_match_v3_spec() {
         assert_eq!(
             Command::Query.encode(),
-            [0x43, 0x53, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00]
+            [0x43, 0x53, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
             Command::Source {
@@ -291,7 +311,7 @@ mod tests {
                 suppress_layer: false,
             }
             .encode(),
-            [0x43, 0x53, 0x02, 0x02, 0x00, 0x00, 0x00, 0x00]
+            [0x43, 0x53, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
             Command::Source {
@@ -299,7 +319,7 @@ mod tests {
                 suppress_layer: false,
             }
             .encode(),
-            [0x43, 0x53, 0x02, 0x02, 0x02, 0x00, 0x00, 0x00]
+            [0x43, 0x53, 0x03, 0x02, 0x02, 0x00, 0x00, 0x00]
         );
         assert_eq!(
             Command::Source {
@@ -307,22 +327,22 @@ mod tests {
                 suppress_layer: true,
             }
             .encode(),
-            [0x43, 0x53, 0x02, 0x02, 0xFF, 0x01, 0x00, 0x00]
+            [0x43, 0x53, 0x03, 0x02, 0xFF, 0x01, 0x00, 0x00]
         );
         assert_eq!(
             Command::Bye.encode(),
-            [0x43, 0x53, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00]
+            [0x43, 0x53, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00]
         );
     }
 
     #[test]
-    fn decode_ack_usb_and_ble_flags() {
-        let raw = [0x43, 0x53, 0x02, 0x01, 0x03, 0x1D, 0x12, 0x02];
+    fn decode_ack_and_evt_usb_and_ble_flags() {
+        let raw = [0x43, 0x53, 0x03, 0x01, 0x03, 0x1D, 0x12, 0x02];
         let rsp = decode_response(&raw).expect("valid ack");
         assert_eq!(
             rsp,
             Response::Ack(Ack {
-                version: 2,
+                version: 3,
                 source_id: 3,
                 flags: AckFlags {
                     me: true,
@@ -331,22 +351,47 @@ mod tests {
                     layer_suppressed: true,
                     source_registered: true,
                     no_source_layers: false,
+                    sync_req: false,
+                    layer_mode_changed: false,
                     raw: 0x1D,
                 },
                 sender: Sender::Ble(2),
                 active_layer: 2,
             })
         );
+
+        let evt_raw = [0x43, 0x53, 0x03, 0x02, 0x01, 0xD9, 0x00, 0x00];
+        let evt = decode_response(&evt_raw).expect("valid evt");
+        assert_eq!(
+            evt,
+            Response::Evt(Ack {
+                version: 3,
+                source_id: 1,
+                flags: AckFlags {
+                    me: true,
+                    pt_word: false,
+                    pending_off: false,
+                    layer_suppressed: true,
+                    source_registered: true,
+                    no_source_layers: false,
+                    sync_req: true,
+                    layer_mode_changed: true,
+                    raw: 0xD9,
+                },
+                sender: Sender::Usb,
+                active_layer: 0,
+            })
+        );
     }
 
     #[test]
     fn decode_ack_with_leading_zero_report_id_and_unmapped_source() {
-        let raw = [0x00, 0x43, 0x53, 0x02, 0x01, 0xFF, 0x23, 0x00, 0x00];
+        let raw = [0x00, 0x43, 0x53, 0x03, 0x01, 0xFF, 0x23, 0x00, 0x00];
         let rsp = decode_response(&raw).expect("valid ack with report id 0");
         assert_eq!(
             rsp,
             Response::Ack(Ack {
-                version: 2,
+                version: 3,
                 source_id: SOURCE_ID_UNMAPPED,
                 flags: AckFlags {
                     me: true,
@@ -355,6 +400,8 @@ mod tests {
                     layer_suppressed: false,
                     source_registered: false,
                     no_source_layers: true,
+                    sync_req: false,
+                    layer_mode_changed: false,
                     raw: 0x23,
                 },
                 sender: Sender::Usb,
@@ -364,13 +411,13 @@ mod tests {
     }
 
     #[test]
-    fn decode_err_responses_including_v1_mismatch() {
-        let raw = [0x43, 0x53, 0x01, 0xFF, 0x00, 0x01, 0xFF, 0x00];
+    fn decode_err_responses_including_v1_v2_mismatch() {
+        let raw = [0x43, 0x53, 0x02, 0xFF, 0x00, 0x01, 0xFF, 0x00];
         let rsp = decode_response(&raw).expect("err should decode across versions");
         assert_eq!(
             rsp,
             Response::Err(ErrResponse {
-                version: 1,
+                version: 2,
                 source_id: 0,
                 code: ErrCode::BadHeaderOrVersion,
                 sender: Sender::Unknown,
@@ -379,13 +426,13 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_malformed_and_v1_ack_reports() {
+    fn decode_rejects_malformed_and_v1_v2_ack_reports() {
         assert_eq!(
-            decode_response(&[0x43, 0x53, 0x02]),
+            decode_response(&[0x43, 0x53, 0x03]),
             Err(DecodeError::InvalidLength(3))
         );
         assert_eq!(
-            decode_response(&[0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00]),
+            decode_response(&[0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00, 0x00]),
             Err(DecodeError::BadMagic([0x00, 0x00]))
         );
         assert_eq!(
@@ -393,7 +440,11 @@ mod tests {
             Err(DecodeError::UnsupportedVersion(1))
         );
         assert_eq!(
-            decode_response(&[0x43, 0x53, 0x02, 0x09, 0x00, 0x00, 0x00, 0x00]),
+            decode_response(&[0x43, 0x53, 0x02, 0x01, 0x00, 0x00, 0x00, 0x00]),
+            Err(DecodeError::UnsupportedVersion(2))
+        );
+        assert_eq!(
+            decode_response(&[0x43, 0x53, 0x03, 0x09, 0x00, 0x00, 0x00, 0x00]),
             Err(DecodeError::UnknownResponseType(0x09))
         );
     }

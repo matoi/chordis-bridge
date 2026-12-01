@@ -2,7 +2,7 @@
 
 Host OS input source synchronization helper for [zmk-chord-input-system](https://github.com/matoi/zmk-chord-input-system) (Chordis).
 
-Monitors host OS keyboard input sources (read-only, no Accessibility or Input Monitoring permissions required) and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the unidirectional S2 protocol (**v2**, numeric input source IDs `0..=254` plus `0xFF` for unmapped sources).
+Monitors host OS keyboard input sources (read-only, no Accessibility or Input Monitoring permissions required) and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the minimal bidirectional protocol (**v3**, numeric input source IDs `0..=254` plus `0xFF` for unmapped sources, on-demand liveness probes, and bidirectional `&cdis_layer` mode sync).
 
 ## Requirements
 
@@ -27,18 +27,19 @@ chordis-bridge/
     └── uninstall-launchagent.sh   Stop and remove LaunchAgent (optionally remove binary)
 ```
 
-## Protocol v2 Overview
+## Protocol v3 Overview
 
-`chordis-bridge` uses a unidirectional S2 protocol (`VERSION = 0x02`). Protocol v1 firmware is intentionally rejected with `VersionMismatch` (`C!`).
+`chordis-bridge` uses a minimal bidirectional protocol (`VERSION = 0x03`). Protocol v1/v2 firmware is intentionally rejected with `VersionMismatch` (`C!`).
 
 - **Host → Keyboard (`CMD_SOURCE = 0x02`)**:
   - `byte 4`: `source_id` (`0..=254` = configured/auto-generated slot ID, `0xFF` = unmapped OS input source)
   - `byte 5`: `flags` (`bit 0` = `REQ_FLAG_SUPPRESS_LAYER`)
-- **Keyboard → Host (`RSP_ACK = 0x01`)**:
+- **Keyboard → Host (`RSP_ACK = 0x01`, `RSP_EVT = 0x02`)**:
   - `byte 4`: keyboard's current `source_id`
-  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`, `SOURCE_REGISTERED`, `NO_SOURCE_LAYERS`)
+  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`, `SOURCE_REGISTERED`, `NO_SOURCE_LAYERS`, `SYNC_REQ`, `LAYER_MODE_CHANGED`)
   - `byte 6`: `sender` (`USB` / `BLE#n`)
   - `byte 7`: `active_layer` (`0` = default layer, `1..=254` = active non-default source layer)
+  - Unsolicited `RSP_EVT` reports let keyboards mirror standalone `&cdis_layer` toggles to the menu bar UI (`LAYER_MODE_CHANGED`) and run on-demand liveness probes (`SYNC_REQ`) for automatic fallback if the bridge exits abnormally.
 
 Input source switching itself stays on the OS/keyboard side (standard HID keys such as `LANG1`/`LANG2`, OS shortcuts, or IME shortcuts); `chordis-bridge` never switches OS input sources itself and only observes and broadcasts the resolved numeric ID.
 

@@ -249,7 +249,20 @@ impl BridgeRuntime {
             HidEvent::Report { device_id, data } => match decode_response(&data) {
                 Ok(rsp) => {
                     self.log(&format!("rx dev={} {:?}", device_id.0, rsp));
+                    let prev_disabled = self.coordinator.is_chord_layer_disabled();
                     let actions = self.coordinator.on_response(device_id, rsp, now);
+                    let next_disabled = self.coordinator.is_chord_layer_disabled();
+                    if prev_disabled != next_disabled {
+                        log::info(&format!(
+                            "keyboard dev={} toggled Chord Input layer mode: {}",
+                            device_id.0,
+                            if next_disabled {
+                                "disabled (default layout)"
+                            } else {
+                                "enabled"
+                            }
+                        ));
+                    }
                     self.dispatch(actions, transport);
                 }
                 Err(err) => {
