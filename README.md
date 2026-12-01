@@ -14,13 +14,13 @@ Monitors host OS keyboard input sources (read-only, no Accessibility or Input Mo
 ```text
 chordis-bridge/
 ├── crates/
-│   ├── protocol/      8-byte binary protocol v2 encode/decode & constants (zero dependencies)
+│   ├── protocol/      8-byte binary protocol v3 encode/decode & constants (zero dependencies)
 │   └── core/          Multi-keyboard session coordinator, coalescing, multi-source slot mapping & TOML config
 ├── app/
 │   └── src/
 │       ├── transport/     OS HID adapter (macOS: IOKit.hid / IOHIDManager on main CFRunLoop)
 │       ├── ime/           OS input source observer & enumerator (macOS: Carbon TIS + distributed notifications)
-│       ├── launch_agent.rs macOS LaunchAgent plist manager
+│       ├── launch_agent.rs macOS Login Item (SMAppService.mainApp) & standalone LaunchAgent fallback
 │       └── ui/            Menu bar / tray app (macOS: native NSStatusBar + --headless mode)
 └── scripts/
     ├── install-launchagent.sh     Build, install ~/.local/bin/chordis-bridge, register & start LaunchAgent
@@ -49,28 +49,30 @@ Input source switching itself stays on the OS/keyboard side (standard HID keys s
 brew install matoi/tap/chordis-bridge
 ```
 
-Start as a login background service (shows the menu bar icon and starts automatically at login):
+This builds `chordis-bridge` from source locally (no Gatekeeper warning, no TCC permissions needed) and packages `ChordisBridge.app` alongside the `chordis-bridge` CLI.
+
+Link the app bundle into `~/Applications` (stays up to date across `brew upgrade`) and launch it:
 
 ```bash
-brew services start chordis-bridge
+mkdir -p ~/Applications
+ln -sfn "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/ChordisBridge.app
+open ~/Applications/ChordisBridge.app
 ```
+
+Enable **Launch at Login** from the menu bar icon (registers `ChordisBridge.app` as a native macOS Login Item via `SMAppService.mainApp`, without `brew services` or a `LaunchAgents` daemon plist).
 
 Useful commands:
 
 ```bash
-# Check service status / restart / stop
-brew services list
-brew services restart chordis-bridge
-brew services stop chordis-bridge
+# Tail logs (written automatically when launched as ChordisBridge.app)
+tail -f ~/Library/Logs/chordis-bridge.log
 
-# Tail logs
-tail -f "$(brew --prefix)/var/log/chordis-bridge.log"
-
-# Upgrade
-brew upgrade chordis-bridge && brew services restart chordis-bridge
+# Upgrade (relaunch the app after upgrading)
+brew upgrade chordis-bridge
 ```
 
-> **Migrating from `scripts/install-launchagent.sh`**: Stop and remove the manual LaunchAgent first (`./scripts/uninstall-launchagent.sh --remove-bin`) before running `brew services start chordis-bridge`.
+> **Migrating from legacy `brew services`**: Run `brew services stop chordis-bridge && rm -f ~/Library/LaunchAgents/sh.brew.chordis-bridge.plist` once before switching to `ChordisBridge.app` and Login Items.
+> **Migrating from `scripts/install-launchagent.sh`**: Run `./scripts/uninstall-launchagent.sh --remove-bin` first.
 
 ## Build & Run from Source (macOS)
 

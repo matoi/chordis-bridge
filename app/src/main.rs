@@ -1,3 +1,4 @@
+use std::io::IsTerminal;
 use std::path::PathBuf;
 
 mod ime;
@@ -98,6 +99,10 @@ fn parse_args() -> Result<CliOptions, String> {
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
+            }
+            arg if arg.starts_with("-psn_") => {
+                // macOS LaunchServices may pass a Process Serial Number when
+                // launching a .app bundle; ignore it cleanly.
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -206,11 +211,20 @@ fn main() {
         }
     }
 
-    if let Err(err) = log::init(
-        opts.debug || opts.headless,
-        opts.log_file.clone(),
-        opts.log_max_bytes,
-    ) {
+    let log_file = opts.log_file.clone().or_else(|| {
+        #[cfg(target_os = "macos")]
+        {
+            if !opts.headless
+                && !std::io::stdin().is_terminal()
+                && launch_agent::macos::is_running_in_app_bundle()
+            {
+                return launch_agent::macos::log_path();
+            }
+        }
+        None
+    });
+
+    if let Err(err) = log::init(opts.debug || opts.headless, log_file, opts.log_max_bytes) {
         eprintln!("chordis-bridge: {err}");
         std::process::exit(1);
     }

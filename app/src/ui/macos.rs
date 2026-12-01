@@ -170,23 +170,26 @@ define_class!(
         fn on_toggle_launch_at_login(&self, _sender: Option<&AnyObject>) {
             if launch_agent::is_managed_by_homebrew() {
                 log::info(
-                    "Launch at Login is managed by Homebrew (use `brew services stop chordis-bridge` to disable)",
+                    "Launch at Login is managed by a legacy Homebrew service (run `brew services stop chordis-bridge` and remove ~/Library/LaunchAgents/sh.brew.chordis-bridge.plist to switch to Login Items)",
                 );
                 self.ivars().state.borrow().refresh_ui(self);
                 return;
             }
-            if launch_agent::is_installed() {
-                match launch_agent::uninstall() {
-                    Ok(()) => log::info("disabled Launch at Login"),
-                    Err(err) => log::info(&err),
+            match launch_agent::login_item_state() {
+                launch_agent::LoginItemState::Enabled => {
+                    match launch_agent::disable_launch_at_login() {
+                        Ok(()) => log::info("disabled Launch at Login"),
+                        Err(err) => log::info(&err),
+                    }
                 }
-            } else {
-                match launch_agent::install() {
-                    Ok(path) => log::info(&format!(
-                        "enabled Launch at Login ({})",
-                        path.display()
-                    )),
-                    Err(err) => log::info(&err),
+                launch_agent::LoginItemState::Disabled
+                | launch_agent::LoginItemState::RequiresApproval => {
+                    match launch_agent::enable_launch_at_login() {
+                        Ok(target) => {
+                            log::info(&format!("enabled Launch at Login ({target})"))
+                        }
+                        Err(err) => log::info(&err),
+                    }
                 }
             }
             self.ivars().state.borrow().refresh_ui(self);
@@ -567,17 +570,28 @@ fn update_status_item(
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
     if launch_agent::is_managed_by_homebrew() {
-        let launch_item = disabled_item(mtm, "Launch at Login (brew services)");
+        let launch_item = disabled_item(mtm, "Launch at Login (legacy brew services)");
         launch_item.setState(1);
         menu.addItem(&launch_item);
     } else {
+        let login_state = launch_agent::login_item_state();
+        let title = match login_state {
+            launch_agent::LoginItemState::RequiresApproval => {
+                "Launch at Login (Approve in System Settings)"
+            }
+            _ => "Launch at Login",
+        };
         let launch_item = action_item(
             mtm,
-            "Launch at Login",
+            title,
             sel!(onToggleLaunchAtLogin:),
             target,
         );
-        launch_item.setState(if launch_agent::is_installed() { 1 } else { 0 });
+        launch_item.setState(if login_state == launch_agent::LoginItemState::Enabled {
+            1
+        } else {
+            0
+        });
         menu.addItem(&launch_item);
     }
 

@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "chordis-bridge"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chordis-bridge-core",
  "chordis-bridge-protocol",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "chordis-bridge-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "chordis-bridge-protocol",
  "serde",
@@ -39,7 +39,7 @@ dependencies = [
 
 [[package]]
 name = "chordis-bridge-protocol"
-version = "0.3.0"
+version = "0.3.1"
 
 [[package]]
 name = "dispatch2"
