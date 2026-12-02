@@ -2,7 +2,7 @@
 
 Host OS input source synchronization helper for [zmk-chord-input-system](https://github.com/matoi/zmk-chord-input-system) (Chordis).
 
-Monitors host OS keyboard input sources (read-only, no Accessibility or Input Monitoring permissions required) and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 8-byte Input/Output reports, USB + BLE) using the minimal bidirectional protocol (**v3**, numeric input source IDs `0..=254` plus `0xFF` for unmapped sources, on-demand liveness probes, and bidirectional `&cdis_layer` mode sync).
+Monitors host OS keyboard input sources (read-only, no Accessibility or Input Monitoring permissions required) and notifies Chordis ZMK keyboards over a vendor-defined Raw HID interface (Usage Page `0xFF9C`, Usage `0x01`, 20-byte Input/Output reports, USB + BLE) using the minimal bidirectional protocol (**v4**, numeric input source IDs `0..=254` plus `0xFF` for unmapped sources, dynamic USB/BLE profile switching with DT labels, on-demand liveness probes, and bidirectional `&cdis_layer` / `&cdis_prof` sync).
 
 ## Requirements
 
@@ -27,19 +27,21 @@ chordis-bridge/
     └── uninstall-launchagent.sh   Stop and remove LaunchAgent (optionally remove binary)
 ```
 
-## Protocol v3 Overview
+## Protocol v4 Overview
 
-`chordis-bridge` uses a minimal bidirectional protocol (`VERSION = 0x03`). Protocol v1/v2 firmware is intentionally rejected with `VersionMismatch` (`C!`).
+`chordis-bridge` uses a minimal bidirectional 20-byte fixed protocol (`VERSION = 0x04`). Legacy v1–v3 firmware is intentionally rejected with `VersionMismatch` (`C!`).
 
-- **Host → Keyboard (`CMD_SOURCE = 0x02`)**:
-  - `byte 4`: `source_id` (`0..=254` = configured/auto-generated slot ID, `0xFF` = unmapped OS input source)
-  - `byte 5`: `flags` (`bit 0` = `REQ_FLAG_SUPPRESS_LAYER`)
-- **Keyboard → Host (`RSP_ACK = 0x01`, `RSP_EVT = 0x02`)**:
-  - `byte 4`: keyboard's current `source_id`
-  - `byte 5`: `flags` (`ME`, `PT_WORD`, `PENDING_OFF`, `LAYER_SUPPRESSED`, `SOURCE_REGISTERED`, `NO_SOURCE_LAYERS`, `SYNC_REQ`, `LAYER_MODE_CHANGED`)
-  - `byte 6`: `sender` (`USB` / `BLE#n`)
-  - `byte 7`: `active_layer` (`0` = default layer, `1..=254` = active non-default source layer)
-  - Unsolicited `RSP_EVT` reports let keyboards mirror standalone `&cdis_layer` toggles to the menu bar UI (`LAYER_MODE_CHANGED`) and run on-demand liveness probes (`SYNC_REQ`) for automatic fallback if the bridge exits abnormally.
+- **Host → Keyboard**:
+  - `CMD_QUERY (0x01)`: read-only handshake
+  - `CMD_SOURCE (0x02)`: `byte 4` = `source_id` (`0..=254` or `0xFF`), `byte 5` = `flags` (`bit 0` = `REQ_FLAG_SUPPRESS_LAYER`)
+  - `CMD_BYE (0x03)`: pause / exit fallback
+  - `CMD_SET_PROFILE (0x04)`: `byte 4` = `profile_id` (`0..=254`, or `0xFF` = reset to keyboard DT default)
+  - `CMD_GET_PROFILE (0x05)`: `byte 4` = `index`, `byte 5` = `chunk` (`0` or `1`, 12-byte UTF-8 label chunks up to 24 bytes)
+- **Keyboard → Host**:
+  - `RSP_ACK (0x01)` / `RSP_EVT (0x02)`: `source_id`, `flags`, `sender`, `active_layer`, `profile_id`, `profile_count`, `flags2` (`PROFILE_CHANGED`, `PROFILE_IS_OVERRIDE`)
+  - `RSP_PROFILE (0x03)`: profile metadata + 12-byte UTF-8 label chunk
+  - Unsolicited `RSP_EVT` reports let keyboards mirror standalone `&cdis_layer` / `&cdis_prof` changes to the menu bar UI and run on-demand liveness probes (`SYNC_REQ`) for automatic fallback if the bridge exits abnormally.
+  - On connect, `chordis-bridge` sends `QUERY` and immediately prioritizes `SOURCE` before fetching profile labels in the background (`GET_PROFILE`), adding zero latency to initial IME synchronization.
 
 Input source switching itself stays on the OS/keyboard side (standard HID keys such as `LANG1`/`LANG2`, OS shortcuts, or IME shortcuts); `chordis-bridge` never switches OS input sources itself and only observes and broadcasts the resolved numeric ID.
 
@@ -137,7 +139,7 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 ### Everyday Control & Troubleshooting
 
 - **Toggle auto-start**: Use **Launch at Login** in the menu bar, or toggle **chordis-bridge** under **System Settings → General → Login Items & Extensions → Allow in the Background**.
-- **Switch layout mode**: Toggling **Disable Chord Input Layer (Use Default Layout)** in the menu bar immediately applies to connected keyboards for the current session without modifying `~/.config/chordis-bridge/config.toml`. To change the startup default, edit `disable_chord_layer` in `config.toml` (and choose **Reload Config** if needed).
+- **Switch profile & layout mode per keyboard**: Hover any connected keyboard under **Keyboards** in the menu bar to switch its active `zmk,chord-input-profile` (on both USB and BLE), reset it to the keyboard default, or toggle **Enable Chord Input Layer** for that keyboard without modifying `~/.config/chordis-bridge/config.toml`. To set defaults on startup/connect, edit `disable_chord_layer` or `profile` in `config.toml` (and choose **Settings & Config → Reload Config** if needed).
 - **Quit & Restart**: Choosing **Quit chordis-bridge** exits cleanly (`SuccessfulExit = false` prevents `launchd` from respawning after an intentional quit, while still respawning on crashes). To restart under `launchd`, run:
   ```bash
   launchctl kickstart -k "gui/$(id -u)/com.matoi.chordis-bridge"
@@ -177,6 +179,10 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 ```toml
 disable_chord_layer = false
 
+# Optional: automatically switch connected keyboards to a matching profile
+# (accepts either a numeric profile-id like `profile = 0` or a DT label string).
+# profile = "Mac Naginata"
+
 [[input_sources.slots]]
 id = 0
 badge = "A"
@@ -202,5 +208,5 @@ Optionally, `match_ids = [...]` can be added to any slot if you want multiple ma
 
 ## Firmware Setup Notes
 
-- **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (protocol v2) on the central build and map numeric source IDs (`0..=254`) to layers/behaviors as needed.
+- **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (protocol v4) on the central build and map numeric source IDs (`0..=254`) and profiles (`zmk,chord-input-profile`) as needed.
 - **BLE GATT cache on macOS**: For already-paired BLE keyboards, toggle Bluetooth OFF/ON (or re-pair once) after flashing so macOS discovers the second HIDS (`0xFF9C`).

@@ -3,8 +3,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use chordis_bridge_protocol::SOURCE_ID_UNMAPPED;
+use chordis_bridge_protocol::{PROFILE_ID_NONE, SOURCE_ID_UNMAPPED};
 use serde::{Deserialize, Serialize};
+
+/// Selector for an optional preferred keyboard profile in `config.toml`.
+/// Matches either a numeric `profile-id` (`0..=254`) or a profile `label` string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProfileSelector {
+    Id(u8),
+    Label(String),
+}
 
 /// User configuration loaded from `~/.config/chordis-bridge/config.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -13,6 +22,11 @@ pub struct Config {
     /// so keyboards stay on their default layout.
     #[serde(default)]
     pub disable_chord_layer: bool,
+
+    /// Optional preferred keyboard profile automatically selected upon connect
+    /// when a matching profile exists on the keyboard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSelector>,
 
     #[serde(default)]
     pub input_sources: InputSourceConfig,
@@ -62,8 +76,21 @@ impl Config {
         })
     }
 
-    /// Validate slot IDs and OS source ID uniqueness.
+    /// Validate preferred profile selector, slot IDs, and OS source ID uniqueness.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(sel) = &self.profile {
+            match sel {
+                ProfileSelector::Id(id) if *id == PROFILE_ID_NONE => {
+                    return Err(format!(
+                        "profile: id {PROFILE_ID_NONE} (0xFF) is reserved for reset/none"
+                    ));
+                }
+                ProfileSelector::Label(label) if label.trim().is_empty() => {
+                    return Err("profile: label must not be empty".to_string());
+                }
+                _ => {}
+            }
+        }
         let mut seen_ids = BTreeSet::new();
         let mut seen_sources = BTreeSet::new();
 
@@ -140,6 +167,24 @@ impl Config {
         out.push_str("# Toggling \"Disable Chord Input Layer\" in the menu bar overrides this for the\n");
         out.push_str("# current session only without modifying this file.\n");
         out.push_str(&format!("disable_chord_layer = {}\n", self.disable_chord_layer));
+
+        out.push_str("\n# Optional: preferred keyboard profile automatically selected on connect.\n");
+        out.push_str("# Specify either a numeric profile-id (e.g. `profile = 0`) or a DT label\n");
+        out.push_str("# (e.g. `profile = \"Mac Naginata\"`). Omit to keep the keyboard's active profile.\n");
+        match &self.profile {
+            Some(ProfileSelector::Id(id)) => {
+                out.push_str(&format!("profile = {id}\n"));
+            }
+            Some(ProfileSelector::Label(label)) => {
+                out.push_str(&format!(
+                    "profile = {}\n",
+                    toml::Value::String(label.clone())
+                ));
+            }
+            None => {
+                out.push_str("# profile = \"Mac Naginata\"\n");
+            }
+        }
 
         out.push_str("\n# Mapping between numeric protocol source IDs (0..=254) and OS Input Source IDs.\n");
         out.push_str("# Reorder `id` values below to match your keyboard keymap/firmware.\n");
@@ -219,6 +264,7 @@ impl Config {
         }
         let cfg = Self {
             disable_chord_layer: false,
+            profile: None,
             input_sources: InputSourceConfig {
                 slots: initial_slots.to_vec(),
             },
@@ -292,6 +338,18 @@ source_id = "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese"
 match_ids = ["com.apple.keylayout.ABC"]
 "#;
         assert!(Config::from_toml_str(dup_source).is_err());
+
+        assert!(Config::from_toml_str("profile = 255\n").is_err());
+        assert!(Config::from_toml_str("profile = \"   \"\n").is_err());
+
+        let by_id = Config::from_toml_str("profile = 2\n").expect("numeric profile");
+        assert_eq!(by_id.profile, Some(ProfileSelector::Id(2)));
+        let by_label =
+            Config::from_toml_str("profile = \"Mac Naginata\"\n").expect("label profile");
+        assert_eq!(
+            by_label.profile,
+            Some(ProfileSelector::Label("Mac Naginata".to_string()))
+        );
     }
 
     #[test]
@@ -302,6 +360,7 @@ match_ids = ["com.apple.keylayout.ABC"]
         ));
         let cfg = Config {
             disable_chord_layer: true,
+            profile: Some(ProfileSelector::Label("Mac Naginata".to_string())),
             input_sources: InputSourceConfig {
                 slots: vec![
                     InputSourceSlot {

@@ -150,6 +150,7 @@ fn run_one_shot_action(opts: &CliOptions) -> Result<(), String> {
         CliAction::GenerateConfig => {
             let cfg = Config {
                 disable_chord_layer: opts.disable_chord_layer.unwrap_or(false),
+                profile: None,
                 input_sources: InputSourceConfig { slots },
             };
             print!("{}", cfg.render_toml(&names));
@@ -169,6 +170,7 @@ fn run_one_shot_action(opts: &CliOptions) -> Result<(), String> {
             }
             let cfg = Config {
                 disable_chord_layer: opts.disable_chord_layer.unwrap_or(false),
+                profile: None,
                 input_sources: InputSourceConfig { slots },
             };
             cfg.write_rendered(&path, &names)?;

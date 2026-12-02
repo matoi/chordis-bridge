@@ -4,8 +4,10 @@ use std::process::Command as ProcessCommand;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chordis_bridge_core::{BridgeStatus, Config, InputSourceSlot, SessionPhase};
-use chordis_bridge_protocol::SOURCE_ID_UNMAPPED;
+use chordis_bridge_core::{
+    BridgeStatus, Config, DeviceId, InputSourceSlot, KeyboardProfile, SessionPhase, SessionStatus,
+};
+use chordis_bridge_protocol::{PROFILE_ID_NONE, SOURCE_ID_UNMAPPED};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
@@ -47,30 +49,44 @@ fn install_signal_handlers() {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuCommand {
+    SetSessionProfile {
+        device_id: DeviceId,
+        profile_id: u8,
+    },
+    ToggleSessionChordLayer {
+        device_id: DeviceId,
+    },
+}
+
 struct AppState {
     runtime: BridgeRuntime,
     transport: Option<MacosHidTransport>,
     status_item: Option<Retained<NSStatusItem>>,
+    menu_actions: Vec<MenuCommand>,
     mtm: MainThreadMarker,
 }
 
 impl AppState {
-    fn refresh_ui(&self, target: &BridgeTarget) {
+    fn refresh_ui(&mut self, target: &BridgeTarget) {
         let Some(status_item) = &self.status_item else {
             return;
         };
         let status = self.runtime.status();
-        let slots = self.runtime.effective_slots();
+        let slots = self.runtime.effective_slots().to_vec();
         let using_auto = self.runtime.using_auto_slots();
         let names = self.runtime.os_localized_names();
+        self.menu_actions.clear();
         update_status_item(
             self.mtm,
             status_item,
             target,
             &status,
-            slots,
+            &slots,
             using_auto,
             &names,
+            &mut self.menu_actions,
         );
     }
 }
@@ -111,7 +127,7 @@ define_class!(
                     runtime.tick(transport);
                 }
             }
-            self.ivars().state.borrow().refresh_ui(self);
+            self.ivars().state.borrow_mut().refresh_ui(self);
         }
 
         #[unsafe(method(onSyncNow:))]
@@ -119,18 +135,40 @@ define_class!(
             self.handle_ime_trigger(ImeTrigger::ForceResync("manual"));
         }
 
-        #[unsafe(method(onToggleDisableChordLayer:))]
-        fn on_toggle_disable_chord_layer(&self, _sender: Option<&AnyObject>) {
+        #[unsafe(method(onDynamicMenuAction:))]
+        fn on_dynamic_menu_action(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else {
+                return;
+            };
+            let tag: isize = unsafe { msg_send![sender, tag] };
+            if tag < 0 {
+                return;
+            }
+            let cmd = {
+                let state = self.ivars().state.borrow();
+                state.menu_actions.get(tag as usize).copied()
+            };
+            let Some(cmd) = cmd else {
+                return;
+            };
             {
                 let mut state = self.ivars().state.borrow_mut();
                 let AppState {
                     runtime, transport, ..
                 } = &mut *state;
                 if let Some(transport) = transport.as_ref() {
-                    runtime.toggle_chord_layer_disabled(transport);
+                    match cmd {
+                        MenuCommand::SetSessionProfile {
+                            device_id,
+                            profile_id,
+                        } => runtime.set_session_profile(device_id, profile_id, transport),
+                        MenuCommand::ToggleSessionChordLayer { device_id } => {
+                            runtime.toggle_session_chord_layer_disabled(device_id, transport)
+                        }
+                    }
                 }
             }
-            self.ivars().state.borrow().refresh_ui(self);
+            self.ivars().state.borrow_mut().refresh_ui(self);
         }
 
         #[unsafe(method(onTogglePause:))]
@@ -144,7 +182,7 @@ define_class!(
                     runtime.toggle_pause(transport);
                 }
             }
-            self.ivars().state.borrow().refresh_ui(self);
+            self.ivars().state.borrow_mut().refresh_ui(self);
         }
 
         #[unsafe(method(onCopyInputSourceId:))]
@@ -172,7 +210,7 @@ define_class!(
                 log::info(
                     "Launch at Login is managed by a legacy Homebrew service (run `brew services stop chordis-bridge` and remove ~/Library/LaunchAgents/sh.brew.chordis-bridge.plist to switch to Login Items)",
                 );
-                self.ivars().state.borrow().refresh_ui(self);
+                self.ivars().state.borrow_mut().refresh_ui(self);
                 return;
             }
             match launch_agent::login_item_state() {
@@ -192,7 +230,7 @@ define_class!(
                     }
                 }
             }
-            self.ivars().state.borrow().refresh_ui(self);
+            self.ivars().state.borrow_mut().refresh_ui(self);
         }
 
         #[unsafe(method(onGenerateConfig:))]
@@ -280,7 +318,7 @@ impl BridgeTarget {
                 }
             }
         }
-        self.ivars().state.borrow().refresh_ui(self);
+        self.ivars().state.borrow_mut().refresh_ui(self);
     }
 
     fn handle_hid_event(&self, event: HidEvent) {
@@ -293,7 +331,7 @@ impl BridgeTarget {
                 runtime.handle_hid(event, transport);
             }
         }
-        self.ivars().state.borrow().refresh_ui(self);
+        self.ivars().state.borrow_mut().refresh_ui(self);
     }
 
     fn perform_quit(&self) {
@@ -347,6 +385,7 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         runtime,
         transport: None,
         status_item,
+        menu_actions: Vec::new(),
         mtm,
     }));
 
@@ -407,6 +446,7 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn update_status_item(
     mtm: MainThreadMarker,
     status_item: &NSStatusItem,
@@ -415,6 +455,7 @@ fn update_status_item(
     slots: &[InputSourceSlot],
     using_auto: bool,
     localized_names: &BTreeMap<String, String>,
+    menu_actions: &mut Vec<MenuCommand>,
 ) {
     let any_mismatch = status
         .sessions
@@ -456,20 +497,15 @@ fn update_status_item(
     let menu = NSMenu::new(mtm);
     menu.setAutoenablesItems(false);
 
-    // Current input source section
+    // 1. Current OS input source summary (compact top line + warning only when needed)
     let source_label = match &status.current_ime {
         Some(ime) => {
             let id_text = format_source_id(ime.source_id);
-            let suffix = if status.chord_layer_disabled {
-                " [Chord OFF]"
-            } else {
-                ""
-            };
             match &ime.localized_name {
                 Some(loc) if !loc.is_empty() => {
-                    format!("Source: {id_text} [{}] — {loc}{suffix}", ime.badge)
+                    format!("Source: {id_text} [{}] — {loc}", ime.badge)
                 }
-                _ => format!("Source: {id_text} [{}]{suffix}", ime.badge),
+                _ => format!("Source: {id_text} [{}]", ime.badge),
             }
         }
         None => "Source: (unknown)".to_string(),
@@ -477,7 +513,6 @@ fn update_status_item(
     menu.addItem(&disabled_item(mtm, &source_label));
 
     if let Some(ime) = &status.current_ime {
-        menu.addItem(&disabled_item(mtm, &format!("ID: {}", ime.os_source_id)));
         if any_unregistered {
             let warn = if ime.source_id == SOURCE_ID_UNMAPPED {
                 "⚠ Current OS input source is unmapped in chordis-bridge".to_string()
@@ -498,37 +533,7 @@ fn update_status_item(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    // Mapped input source slots section
-    let mode_tag = if using_auto { "auto" } else { "config" };
-    menu.addItem(&disabled_item(
-        mtm,
-        &format!("Input Sources ({}, {mode_tag})", slots.len()),
-    ));
-    let active_slot_id = status.current_ime.as_ref().map(|i| i.source_id);
-    if slots.is_empty() {
-        menu.addItem(&disabled_item(mtm, "  (No enabled input sources)"));
-    } else {
-        for slot in slots {
-            let marker = if active_slot_id == Some(slot.id) {
-                "●"
-            } else {
-                " "
-            };
-            let slot_badge = slot.badge.as_deref().unwrap_or("?");
-            let display_name = localized_names
-                .get(&slot.source_id)
-                .map(String::as_str)
-                .unwrap_or(slot.source_id.as_str());
-            menu.addItem(&disabled_item(
-                mtm,
-                &format!("  {marker} #{} [{slot_badge}] {display_name}", slot.id),
-            ));
-        }
-    }
-
-    menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-    // Connected keyboards section
+    // 2. Connected keyboards (each Ready keyboard has an interactive submenu for Profile & Chord Layer)
     menu.addItem(&disabled_item(
         mtm,
         &format!("Keyboards ({ready_count}/{})", status.sessions.len()),
@@ -538,22 +543,18 @@ fn update_status_item(
     } else {
         for session in &status.sessions {
             let line = format_session_line(session);
-            menu.addItem(&disabled_item(mtm, &line));
+            if session.phase == SessionPhase::Ready {
+                let sub = build_keyboard_submenu(mtm, target, session, menu_actions);
+                menu.addItem(&submenu_item(mtm, &line, &sub));
+            } else {
+                menu.addItem(&disabled_item(mtm, &line));
+            }
         }
     }
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    // Actions
-    let disable_item = action_item(
-        mtm,
-        "Disable Chord Input Layer (Use Default Layout)",
-        sel!(onToggleDisableChordLayer:),
-        target,
-    );
-    disable_item.setState(if status.chord_layer_disabled { 1 } else { 0 });
-    menu.addItem(&disable_item);
-
+    // 3. Daily sync controls
     menu.addItem(&action_item(mtm, "Sync Now", sel!(onSyncNow:), target));
     let pause_title = if status.paused {
         "Resume Sync"
@@ -569,56 +570,18 @@ fn update_status_item(
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
-    if launch_agent::is_managed_by_homebrew() {
-        let launch_item = disabled_item(mtm, "Launch at Login (legacy brew services)");
-        launch_item.setState(1);
-        menu.addItem(&launch_item);
-    } else {
-        let login_state = launch_agent::login_item_state();
-        let title = match login_state {
-            launch_agent::LoginItemState::RequiresApproval => {
-                "Launch at Login (Approve in System Settings)"
-            }
-            _ => "Launch at Login",
-        };
-        let launch_item = action_item(
-            mtm,
-            title,
-            sel!(onToggleLaunchAtLogin:),
-            target,
-        );
-        launch_item.setState(if login_state == launch_agent::LoginItemState::Enabled {
-            1
-        } else {
-            0
-        });
-        menu.addItem(&launch_item);
-    }
+    // 4. Input Sources submenu (slot list + current OS source ID + copy action)
+    let mode_tag = if using_auto { "auto" } else { "config" };
+    let sources_sub = build_input_sources_submenu(mtm, target, status, slots, localized_names);
+    menu.addItem(&submenu_item(
+        mtm,
+        &format!("Input Sources ({}, {mode_tag})", slots.len()),
+        &sources_sub,
+    ));
 
-    menu.addItem(&action_item(
-        mtm,
-        "Copy Current Input Source ID",
-        sel!(onCopyInputSourceId:),
-        target,
-    ));
-    menu.addItem(&action_item(
-        mtm,
-        "Generate Config from Input Sources",
-        sel!(onGenerateConfig:),
-        target,
-    ));
-    menu.addItem(&action_item(
-        mtm,
-        "Open Config File...",
-        sel!(onOpenConfig:),
-        target,
-    ));
-    menu.addItem(&action_item(
-        mtm,
-        "Reload Config",
-        sel!(onReloadConfig:),
-        target,
-    ));
+    // 5. Settings & Config submenu (Launch at Login + config file actions)
+    let settings_sub = build_settings_submenu(mtm, target);
+    menu.addItem(&submenu_item(mtm, "Settings & Config", &settings_sub));
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -632,7 +595,223 @@ fn update_status_item(
     status_item.setMenu(Some(&menu));
 }
 
-fn session_has_unregistered_source(session: &chordis_bridge_core::SessionStatus) -> bool {
+fn build_keyboard_submenu(
+    mtm: MainThreadMarker,
+    target: &BridgeTarget,
+    session: &SessionStatus,
+    menu_actions: &mut Vec<MenuCommand>,
+) -> Retained<NSMenu> {
+    let sub = NSMenu::new(mtm);
+    sub.setAutoenablesItems(false);
+
+    // Status detail line
+    if let Some(ack) = session.last_ack {
+        let mut details = vec![
+            format!("{}", ack.sender),
+            format_source_id(ack.source_id),
+            format!("Layer {}", ack.active_layer),
+        ];
+        if !ack.flags.me {
+            details.push("inactive".to_string());
+        }
+        if ack.flags.pt_word {
+            details.push("pt_word".to_string());
+        }
+        if ack.flags.pending_off {
+            details.push("pending_off".to_string());
+        }
+        sub.addItem(&disabled_item(
+            mtm,
+            &format!("Status: {}", details.join(" · ")),
+        ));
+    }
+
+    // Profile selection section
+    let profile_count = session.last_ack.map_or(0, |a| a.profile_count);
+    if profile_count > 0 || !session.profiles.is_empty() || session.fetching_profiles {
+        sub.addItem(&NSMenuItem::separatorItem(mtm));
+        sub.addItem(&disabled_item(mtm, "Profile"));
+
+        let active_pid = session.last_ack.map(|a| a.profile_id);
+        let is_override = session
+            .last_ack
+            .is_some_and(|a| a.flags2.profile_is_override);
+
+        if session.fetching_profiles && session.profiles.is_empty() {
+            sub.addItem(&disabled_item(mtm, "  Loading profiles..."));
+        } else {
+            for prof in &session.profiles {
+                let title = format_profile_menu_title(prof);
+                let item = dynamic_action_item(
+                    mtm,
+                    &title,
+                    target,
+                    menu_actions,
+                    MenuCommand::SetSessionProfile {
+                        device_id: session.info.id,
+                        profile_id: prof.profile_id,
+                    },
+                );
+                item.setState(if active_pid == Some(prof.profile_id) {
+                    1
+                } else {
+                    0
+                });
+                sub.addItem(&item);
+            }
+            if is_override {
+                sub.addItem(&dynamic_action_item(
+                    mtm,
+                    "Reset to Keyboard Default",
+                    target,
+                    menu_actions,
+                    MenuCommand::SetSessionProfile {
+                        device_id: session.info.id,
+                        profile_id: PROFILE_ID_NONE,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Per-keyboard Chord Input Layer toggle
+    sub.addItem(&NSMenuItem::separatorItem(mtm));
+    let no_layers = session.last_ack.is_some_and(|a| a.flags.no_source_layers);
+    let chord_title = if no_layers {
+        "Enable Chord Input Layer (no layers in profile)"
+    } else {
+        "Enable Chord Input Layer"
+    };
+    let chord_item = dynamic_action_item(
+        mtm,
+        chord_title,
+        target,
+        menu_actions,
+        MenuCommand::ToggleSessionChordLayer {
+            device_id: session.info.id,
+        },
+    );
+    chord_item.setState(if !session.suppress_layer { 1 } else { 0 });
+    sub.addItem(&chord_item);
+
+    sub
+}
+
+fn build_input_sources_submenu(
+    mtm: MainThreadMarker,
+    target: &BridgeTarget,
+    status: &BridgeStatus,
+    slots: &[InputSourceSlot],
+    localized_names: &BTreeMap<String, String>,
+) -> Retained<NSMenu> {
+    let sub = NSMenu::new(mtm);
+    sub.setAutoenablesItems(false);
+
+    if let Some(ime) = &status.current_ime {
+        sub.addItem(&disabled_item(mtm, &format!("ID: {}", ime.os_source_id)));
+        sub.addItem(&NSMenuItem::separatorItem(mtm));
+    }
+
+    let active_slot_id = status.current_ime.as_ref().map(|i| i.source_id);
+    if slots.is_empty() {
+        sub.addItem(&disabled_item(mtm, "(No enabled input sources)"));
+    } else {
+        for slot in slots {
+            let marker = if active_slot_id == Some(slot.id) {
+                "●"
+            } else {
+                " "
+            };
+            let slot_badge = slot.badge.as_deref().unwrap_or("?");
+            let display_name = localized_names
+                .get(&slot.source_id)
+                .map(String::as_str)
+                .unwrap_or(slot.source_id.as_str());
+            sub.addItem(&disabled_item(
+                mtm,
+                &format!("{marker} #{} [{slot_badge}] {display_name}", slot.id),
+            ));
+        }
+    }
+
+    sub.addItem(&NSMenuItem::separatorItem(mtm));
+    sub.addItem(&action_item(
+        mtm,
+        "Copy Current Input Source ID",
+        sel!(onCopyInputSourceId:),
+        target,
+    ));
+
+    sub
+}
+
+fn build_settings_submenu(mtm: MainThreadMarker, target: &BridgeTarget) -> Retained<NSMenu> {
+    let sub = NSMenu::new(mtm);
+    sub.setAutoenablesItems(false);
+
+    if launch_agent::is_managed_by_homebrew() {
+        let launch_item = disabled_item(mtm, "Launch at Login (legacy brew services)");
+        launch_item.setState(1);
+        sub.addItem(&launch_item);
+    } else {
+        let login_state = launch_agent::login_item_state();
+        let title = match login_state {
+            launch_agent::LoginItemState::RequiresApproval => {
+                "Launch at Login (Approve in System Settings)"
+            }
+            _ => "Launch at Login",
+        };
+        let launch_item = action_item(mtm, title, sel!(onToggleLaunchAtLogin:), target);
+        launch_item.setState(if login_state == launch_agent::LoginItemState::Enabled {
+            1
+        } else {
+            0
+        });
+        sub.addItem(&launch_item);
+    }
+
+    sub.addItem(&NSMenuItem::separatorItem(mtm));
+    sub.addItem(&action_item(
+        mtm,
+        "Generate Config from Input Sources",
+        sel!(onGenerateConfig:),
+        target,
+    ));
+    sub.addItem(&action_item(
+        mtm,
+        "Open Config File...",
+        sel!(onOpenConfig:),
+        target,
+    ));
+    sub.addItem(&action_item(
+        mtm,
+        "Reload Config",
+        sel!(onReloadConfig:),
+        target,
+    ));
+
+    sub
+}
+
+fn format_profile_menu_title(prof: &KeyboardProfile) -> String {
+    let trimmed = prof.label.trim();
+    let suffix = if prof.is_endpoint_default {
+        ", default"
+    } else {
+        ""
+    };
+    if trimmed.is_empty() {
+        if prof.is_endpoint_default {
+            format!("Profile #{} (default)", prof.profile_id)
+        } else {
+            format!("Profile #{}", prof.profile_id)
+        }
+    } else {
+        format!("{trimmed} (#{}{suffix})", prof.profile_id)
+    }
+}
+
+fn session_has_unregistered_source(session: &SessionStatus) -> bool {
     if session.phase != SessionPhase::Ready {
         return false;
     }
@@ -646,24 +825,20 @@ fn session_has_unregistered_source(session: &chordis_bridge_core::SessionStatus)
         && !ack.flags.source_registered
 }
 
-fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
+fn format_session_line(session: &SessionStatus) -> String {
     let base = format!("{} [{}]", session.info.name, session.info.transport);
     match session.phase {
         SessionPhase::Ready => {
             if let Some(ack) = session.last_ack {
-                let id_str = if ack.source_id == SOURCE_ID_UNMAPPED {
-                    "unmapped".to_string()
-                } else {
-                    format!("#{}", ack.source_id)
-                };
+                let id_str = format_source_id(ack.source_id);
                 let state = if ack.flags.no_source_layers {
-                    format!("{id_str} · no layers configured")
+                    "no layers".to_string()
                 } else if ack.flags.layer_suppressed {
-                    format!("{id_str} · default")
+                    "Default".to_string()
                 } else if ack.source_id != 0 && !ack.flags.source_registered {
                     format!("⚠ {id_str} not on keyboard · L0")
                 } else {
-                    format!("{id_str} · L{}", ack.active_layer)
+                    format!("L{}", ack.active_layer)
                 };
                 let mut extras = Vec::new();
                 if !ack.flags.me {
@@ -680,14 +855,14 @@ fn format_session_line(session: &chordis_bridge_core::SessionStatus) -> String {
                 } else {
                     "●"
                 };
+                let summary = match session.active_profile_name() {
+                    Some(prof_name) => format!("{prof_name} · {state}"),
+                    None => format!("{} · {id_str} · {state}", ack.sender),
+                };
                 if extras.is_empty() {
-                    format!("  {bullet} {base} — {} · {state}", ack.sender)
+                    format!("  {bullet} {base} — {summary}")
                 } else {
-                    format!(
-                        "  {bullet} {base} — {} · {state} ({})",
-                        ack.sender,
-                        extras.join(", ")
-                    )
+                    format!("  {bullet} {base} — {summary} ({})", extras.join(", "))
                 }
             } else {
                 format!("  ● {base} — ready")
@@ -714,6 +889,24 @@ fn disabled_item(mtm: MainThreadMarker, title: &str) -> Retained<NSMenuItem> {
     item
 }
 
+fn submenu_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    submenu: &NSMenu,
+) -> Retained<NSMenuItem> {
+    let item = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            mtm.alloc(),
+            &NSString::from_str(title),
+            None,
+            &NSString::from_str(""),
+        )
+    };
+    item.setSubmenu(Some(submenu));
+    item.setEnabled(true);
+    item
+}
+
 fn action_item(
     mtm: MainThreadMarker,
     title: &str,
@@ -735,13 +928,27 @@ fn action_item(
     item
 }
 
+fn dynamic_action_item(
+    mtm: MainThreadMarker,
+    title: &str,
+    target: &BridgeTarget,
+    menu_actions: &mut Vec<MenuCommand>,
+    cmd: MenuCommand,
+) -> Retained<NSMenuItem> {
+    let idx = menu_actions.len() as isize;
+    menu_actions.push(cmd);
+    let item = action_item(mtm, title, sel!(onDynamicMenuAction:), target);
+    item.setTag(idx);
+    item
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chordis_bridge_core::{DeviceId, DeviceInfo, SessionStatus};
-    use chordis_bridge_protocol::{Ack, AckFlags, Sender, VERSION};
+    use chordis_bridge_core::{DeviceId, DeviceInfo};
+    use chordis_bridge_protocol::{Ack, AckFlags, AckFlags2, Sender, VERSION};
 
-    fn mk_session(ack: Ack) -> SessionStatus {
+    fn mk_session(ack: Ack, profiles: Vec<KeyboardProfile>) -> SessionStatus {
         SessionStatus {
             info: DeviceInfo {
                 id: DeviceId(1),
@@ -752,67 +959,87 @@ mod tests {
             },
             phase: SessionPhase::Ready,
             last_ack: Some(ack),
+            suppress_layer: ack.flags.layer_suppressed,
+            profiles,
+            fetching_profiles: false,
         }
     }
 
     #[test]
-    fn detects_unregistered_source_and_formats_session_lines() {
-        let registered = mk_session(Ack {
-            version: VERSION,
-            source_id: 1,
-            flags: AckFlags {
-                me: true,
-                source_registered: true,
-                ..Default::default()
+    fn detects_unregistered_source_and_formats_session_lines_with_profiles() {
+        let profiles = vec![KeyboardProfile {
+            index: 0,
+            profile_id: 0,
+            label: "Mac Naginata".to_string(),
+            is_default: false,
+            suppress_layer_default: false,
+            has_any_layer: true,
+            is_endpoint_default: true,
+        }];
+        let registered = mk_session(
+            Ack {
+                version: VERSION,
+                source_id: 1,
+                flags: AckFlags {
+                    me: true,
+                    source_registered: true,
+                    ..Default::default()
+                },
+                sender: Sender::Usb,
+                active_layer: 1,
+                profile_id: 0,
+                profile_count: 1,
+                flags2: AckFlags2::default(),
             },
-            sender: Sender::Usb,
-            active_layer: 1,
-        });
+            profiles.clone(),
+        );
         assert!(!session_has_unregistered_source(&registered));
-        assert!(format_session_line(&registered).contains("#1 · L1"));
+        assert!(format_session_line(&registered).contains("Mac Naginata · L1"));
+        assert_eq!(
+            format_profile_menu_title(&profiles[0]),
+            "Mac Naginata (#0, default)"
+        );
 
-        let unreg = mk_session(Ack {
-            version: VERSION,
-            source_id: 2,
-            flags: AckFlags {
-                me: true,
-                source_registered: false,
-                ..Default::default()
+        let unreg = mk_session(
+            Ack {
+                version: VERSION,
+                source_id: 2,
+                flags: AckFlags {
+                    me: true,
+                    source_registered: false,
+                    ..Default::default()
+                },
+                sender: Sender::Usb,
+                active_layer: 0,
+                profile_id: PROFILE_ID_NONE,
+                profile_count: 0,
+                flags2: AckFlags2::default(),
             },
-            sender: Sender::Usb,
-            active_layer: 0,
-        });
+            Vec::new(),
+        );
         assert!(session_has_unregistered_source(&unreg));
-        let unreg_line = format_session_line(&unreg);
-        assert!(unreg_line.contains("⚠ #2 not on keyboard · L0"));
+        assert!(format_session_line(&unreg).contains("⚠ #2 not on keyboard · L0"));
 
-        let no_layers = mk_session(Ack {
-            version: VERSION,
-            source_id: 2,
-            flags: AckFlags {
-                me: true,
-                layer_suppressed: true,
-                source_registered: false,
-                no_source_layers: true,
-                ..Default::default()
+        let no_layers = mk_session(
+            Ack {
+                version: VERSION,
+                source_id: 2,
+                flags: AckFlags {
+                    me: true,
+                    layer_suppressed: true,
+                    source_registered: false,
+                    no_source_layers: true,
+                    ..Default::default()
+                },
+                sender: Sender::Usb,
+                active_layer: 0,
+                profile_id: PROFILE_ID_NONE,
+                profile_count: 0,
+                flags2: AckFlags2::default(),
             },
-            sender: Sender::Usb,
-            active_layer: 0,
-        });
+            Vec::new(),
+        );
         assert!(!session_has_unregistered_source(&no_layers));
-        assert!(format_session_line(&no_layers).contains("no layers configured"));
-
-        let inactive = mk_session(Ack {
-            version: VERSION,
-            source_id: 2,
-            flags: AckFlags {
-                me: false,
-                source_registered: false,
-                ..Default::default()
-            },
-            sender: Sender::Ble(0),
-            active_layer: 0,
-        });
-        assert!(!session_has_unregistered_source(&inactive));
+        assert!(format_session_line(&no_layers).contains("no layers"));
     }
 }

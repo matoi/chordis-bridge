@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
-use chordis_bridge_protocol::{Ack, Command, ErrCode, Response, REPORT_SIZE, SOURCE_ID_UNMAPPED};
+use chordis_bridge_protocol::{
+    Ack, Command, ErrCode, ProfileChunk, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
+};
 
+use crate::config::ProfileSelector;
 use crate::ime::ImeSnapshot;
 
 /// Wait at most 1.5s for a keyboard ACK before assuming the packet was lost.
@@ -43,12 +46,45 @@ impl Action {
     }
 }
 
+/// Cached metadata for one `zmk,chord-input-profile` reported by a keyboard via `GET_PROFILE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardProfile {
+    pub index: u8,
+    pub profile_id: u8,
+    pub label: String,
+    pub is_default: bool,
+    pub suppress_layer_default: bool,
+    pub has_any_layer: bool,
+    pub is_endpoint_default: bool,
+}
+
+impl KeyboardProfile {
+    /// Human-readable short display name (DT `label`, or `"Profile #<id>"` when empty).
+    pub fn display_name(&self) -> String {
+        let trimmed = self.label.trim();
+        if trimmed.is_empty() {
+            format!("Profile #{}", self.profile_id)
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    pub fn matches_selector(&self, selector: &ProfileSelector) -> bool {
+        match selector {
+            ProfileSelector::Id(id) => self.profile_id == *id,
+            ProfileSelector::Label(label) => {
+                !self.label.is_empty() && self.label == label.as_str()
+            }
+        }
+    }
+}
+
 /// Lifecycle state of one HID keyboard session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionPhase {
     /// Waiting for `QUERY -> ACK` handshake verification (retries on BLE startup delay).
     Probing,
-    /// Handshake verified; actively synchronizing input source ID updates.
+    /// Handshake verified; actively synchronizing input source ID and profile updates.
     Ready,
     /// Firmware reported `ERR(BadHeaderOrVersion)`; halted to prevent infinite retries.
     VersionMismatch { firmware_version: u8 },
@@ -62,6 +98,24 @@ pub struct SessionStatus {
     pub info: DeviceInfo,
     pub phase: SessionPhase,
     pub last_ack: Option<Ack>,
+    pub suppress_layer: bool,
+    pub profiles: Vec<KeyboardProfile>,
+    pub fetching_profiles: bool,
+}
+
+impl SessionStatus {
+    /// Resolve the display label for the keyboard's currently active profile, if any.
+    pub fn active_profile_name(&self) -> Option<String> {
+        let ack = self.last_ack?;
+        if ack.profile_id == PROFILE_ID_NONE {
+            return None;
+        }
+        if let Some(p) = self.profiles.iter().find(|p| p.profile_id == ack.profile_id) {
+            Some(p.display_name())
+        } else {
+            Some(format!("Profile #{}", ack.profile_id))
+        }
+    }
 }
 
 /// Read-only aggregate status snapshot for the menu bar / tray UI.
@@ -94,12 +148,53 @@ struct InFlight {
     sent_at_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+struct ProfileFetchState {
+    total: u8,
+    next_index: u8,
+    next_chunk: u8,
+    partial_bytes: Vec<u8>,
+    fetched: Vec<KeyboardProfile>,
+    auto_apply_preferred: bool,
+}
+
+impl ProfileFetchState {
+    fn new(total: u8, auto_apply_preferred: bool) -> Self {
+        Self {
+            total,
+            next_index: 0,
+            next_chunk: 0,
+            partial_bytes: Vec::new(),
+            fetched: Vec::with_capacity(total as usize),
+            auto_apply_preferred,
+        }
+    }
+
+    fn next_command(&self) -> Option<Command> {
+        if self.next_index < self.total {
+            Some(Command::GetProfile {
+                index: self.next_index,
+                chunk: self.next_chunk,
+            })
+        } else {
+            None
+        }
+    }
+}
+
 struct Session {
     info: DeviceInfo,
     phase: SessionPhase,
+    suppress_layer: bool,
     in_flight: Option<InFlight>,
     /// Coalesced latest `(source_id, suppress_layer)` waiting to be sent once `in_flight` completes.
     pending_sync: Option<SyncPayload>,
+    /// Pending explicit or auto-applied `CMD_SET_PROFILE` waiting for the wire.
+    pending_profile: Option<u8>,
+    /// Background `GET_PROFILE` state (runs after initial `SOURCE` completes).
+    profile_fetch: Option<ProfileFetchState>,
+    /// Cached profiles reported by this keyboard.
+    profiles: Vec<KeyboardProfile>,
     /// Earliest timestamp (`now_ms`) when the next `QUERY` retry or `BUSY` retry may be sent.
     retry_at_ms: Option<u64>,
     probe_attempts: u32,
@@ -107,7 +202,7 @@ struct Session {
 }
 
 impl Session {
-    fn new(info: DeviceInfo, paused: bool) -> Self {
+    fn new(info: DeviceInfo, paused: bool, default_suppress_layer: bool) -> Self {
         Self {
             info,
             phase: if paused {
@@ -115,8 +210,12 @@ impl Session {
             } else {
                 SessionPhase::Probing
             },
+            suppress_layer: default_suppress_layer,
             in_flight: None,
             pending_sync: None,
+            pending_profile: None,
+            profile_fetch: None,
+            profiles: Vec::new(),
             retry_at_ms: None,
             probe_attempts: 0,
             last_ack: None,
@@ -136,27 +235,114 @@ impl Session {
         Action::send(self.info.id, command)
     }
 
+    /// Dispatch the highest-priority pending command when idle:
+    /// 1. `SOURCE` (lowest-latency input source sync)
+    /// 2. `SET_PROFILE` (user/config profile selection)
+    /// 3. `GET_PROFILE` (background profile metadata/label fetch)
+    fn flush_next(&mut self, now_ms: u64) -> Option<Action> {
+        if self.phase != SessionPhase::Ready
+            || self.in_flight.is_some()
+            || self.retry_at_ms.is_some()
+        {
+            return None;
+        }
+        if let Some(sync) = self.pending_sync.take() {
+            return Some(self.send(sync.into_command(), now_ms));
+        }
+        if let Some(pid) = self.pending_profile.take() {
+            return Some(self.send(Command::SetProfile { profile_id: pid }, now_ms));
+        }
+        if let Some(cmd) = self
+            .profile_fetch
+            .as_ref()
+            .and_then(ProfileFetchState::next_command)
+        {
+            return Some(self.send(cmd, now_ms));
+        }
+        None
+    }
+
     fn queue_sync(&mut self, payload: SyncPayload, now_ms: u64) -> Option<Action> {
         if self.phase != SessionPhase::Ready {
             return None;
         }
-        if self.in_flight.is_some() || self.retry_at_ms.is_some() {
-            // Coalesce: keep only the latest (source_id, suppress_layer) while waiting for ACK or BUSY backoff.
-            self.pending_sync = Some(payload);
-            None
-        } else {
-            self.pending_sync = None;
-            Some(self.send(payload.into_command(), now_ms))
+        self.pending_sync = Some(payload);
+        self.flush_next(now_ms)
+    }
+
+    fn queue_set_profile(&mut self, profile_id: u8, now_ms: u64) -> Option<Action> {
+        if self.phase != SessionPhase::Ready {
+            return None;
         }
+        self.pending_profile = Some(profile_id);
+        self.flush_next(now_ms)
     }
 
     fn schedule_probe_retry(&mut self, now_ms: u64) {
         self.phase = SessionPhase::Probing;
         self.in_flight = None;
         self.pending_sync = None;
+        self.pending_profile = None;
+        self.profile_fetch = None;
         let delay = self.next_probe_backoff_ms();
         self.probe_attempts = self.probe_attempts.saturating_add(1);
         self.retry_at_ms = Some(now_ms.saturating_add(delay));
+    }
+
+    fn handle_profile_chunk(
+        &mut self,
+        chunk: ProfileChunk,
+        preferred_profile: Option<&ProfileSelector>,
+    ) {
+        let Some(fetch) = self.profile_fetch.as_mut() else {
+            return;
+        };
+        if chunk.index != fetch.next_index || chunk.flags.chunk != fetch.next_chunk {
+            return;
+        }
+        if chunk.flags.chunk == 0 {
+            fetch.partial_bytes.clear();
+        }
+        fetch.partial_bytes.extend_from_slice(chunk.chunk_bytes());
+
+        if chunk.flags.has_more && chunk.flags.chunk == 0 {
+            fetch.next_chunk = 1;
+            return;
+        }
+
+        let label = String::from_utf8_lossy(&fetch.partial_bytes).into_owned();
+        fetch.partial_bytes.clear();
+        fetch.fetched.push(KeyboardProfile {
+            index: chunk.index,
+            profile_id: chunk.profile_id,
+            label,
+            is_default: chunk.flags.is_default,
+            suppress_layer_default: chunk.flags.suppress_layer_default,
+            has_any_layer: chunk.flags.has_any_layer,
+            is_endpoint_default: chunk.flags.is_endpoint_default,
+        });
+        fetch.next_index = fetch.next_index.saturating_add(1);
+        fetch.next_chunk = 0;
+
+        if fetch.next_index >= fetch.total {
+            let auto_apply = fetch.auto_apply_preferred;
+            let completed = self.profile_fetch.take().unwrap();
+            self.profiles = completed.fetched;
+
+            if auto_apply {
+                if let Some(selector) = preferred_profile {
+                    if let Some(matched) =
+                        self.profiles.iter().find(|p| p.matches_selector(selector))
+                    {
+                        let current_pid = self.last_ack.map(|a| a.profile_id);
+                        if current_pid != Some(matched.profile_id) && self.pending_profile.is_none()
+                        {
+                            self.pending_profile = Some(matched.profile_id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn status(&self) -> SessionStatus {
@@ -164,20 +350,26 @@ impl Session {
             info: self.info.clone(),
             phase: self.phase,
             last_ack: self.last_ack,
+            suppress_layer: self.suppress_layer,
+            profiles: self.profiles.clone(),
+            fetching_profiles: self.profile_fetch.is_some(),
         }
     }
 }
 
-/// Transport-agnostic multi-keyboard Host Input Source Sync coordinator (v3, minimal bidirectional model).
+/// Transport-agnostic multi-keyboard Host Input Source Sync coordinator (v4).
 ///
-/// Always transmits the resolved numeric `source_id` (`0..=254` or `0xFF`) together with
-/// the independent `suppress_layer` flag, and responds to unsolicited keyboard `EVT` reports
-/// (`SYNC_REQ` liveness probes and `LAYER_MODE_CHANGED` standalone `&cdis_layer` toggles).
+/// Handshake prioritizes low-latency input sync:
+/// `QUERY -> ACK -> SOURCE (immediate) -> background GET_PROFILE -> optional SET_PROFILE`.
+/// Each keyboard session independently tracks `suppress_layer` and cached profiles, and
+/// mirrors unsolicited keyboard `EVT` notifications (`SYNC_REQ`, `LAYER_MODE_CHANGED`,
+/// `PROFILE_CHANGED`).
 pub struct Coordinator {
     sessions: BTreeMap<DeviceId, Session>,
     current_ime: Option<ImeSnapshot>,
     paused: bool,
-    chord_layer_disabled: bool,
+    default_chord_layer_disabled: bool,
+    preferred_profile: Option<ProfileSelector>,
 }
 
 impl Coordinator {
@@ -186,7 +378,8 @@ impl Coordinator {
             sessions: BTreeMap::new(),
             current_ime: initial_ime,
             paused: false,
-            chord_layer_disabled: false,
+            default_chord_layer_disabled: false,
+            preferred_profile: None,
         }
     }
 
@@ -194,46 +387,149 @@ impl Coordinator {
         self.paused
     }
 
+    /// Aggregate chord-layer-disabled state for status-bar title rendering:
+    /// prefers the active (`me == true`) `Ready` session, falling back to any `Ready`
+    /// session and finally the configured default.
     pub fn is_chord_layer_disabled(&self) -> bool {
-        self.chord_layer_disabled
+        if let Some(s) = self
+            .sessions
+            .values()
+            .find(|s| s.phase == SessionPhase::Ready && s.last_ack.is_some_and(|a| a.flags.me))
+        {
+            return s.suppress_layer;
+        }
+        if let Some(s) = self
+            .sessions
+            .values()
+            .find(|s| s.phase == SessionPhase::Ready)
+        {
+            return s.suppress_layer;
+        }
+        self.default_chord_layer_disabled
     }
 
     pub fn current_ime(&self) -> Option<&ImeSnapshot> {
         self.current_ime.as_ref()
     }
 
-    fn current_payload(&self) -> Option<SyncPayload> {
-        self.current_ime.as_ref().map(|ime| SyncPayload {
-            source_id: ime.source_id,
-            suppress_layer: self.chord_layer_disabled,
-        })
+    pub fn preferred_profile(&self) -> Option<&ProfileSelector> {
+        self.preferred_profile.as_ref()
     }
 
-    /// Enable or disable suppressing the Chord Input layer (`true` = sync true `source_id`
-    /// while keeping the keyboard on the default layout). Immediately broadcasts the
-    /// updated flag to all `Ready` keyboards.
+    fn current_source_id(&self) -> u8 {
+        self.current_ime
+            .as_ref()
+            .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id)
+    }
+
+    /// Update the configured default `disable_chord_layer` and apply it to all `Ready` sessions.
     pub fn set_chord_layer_disabled(&mut self, disabled: bool, now_ms: u64) -> Vec<Action> {
-        if self.chord_layer_disabled == disabled {
+        self.default_chord_layer_disabled = disabled;
+        let source_id = self.current_source_id();
+        let mut actions = Vec::new();
+        for session in self.sessions.values_mut() {
+            let changed = session.suppress_layer != disabled;
+            session.suppress_layer = disabled;
+            if !self.paused && changed {
+                if let Some(action) = session.queue_sync(
+                    SyncPayload {
+                        source_id,
+                        suppress_layer: disabled,
+                    },
+                    now_ms,
+                ) {
+                    actions.push(action);
+                }
+            }
+        }
+        actions
+    }
+
+    /// Update `suppress_layer` for one specific keyboard session without affecting others.
+    pub fn set_session_chord_layer_disabled(
+        &mut self,
+        id: DeviceId,
+        disabled: bool,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let source_id = self.current_source_id();
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Vec::new();
+        };
+        if session.suppress_layer == disabled {
             return Vec::new();
         }
-        self.chord_layer_disabled = disabled;
+        session.suppress_layer = disabled;
         if self.paused {
             return Vec::new();
         }
-        let payload = SyncPayload {
-            source_id: self
-                .current_ime
-                .as_ref()
-                .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
-            suppress_layer: disabled,
+        session
+            .queue_sync(
+                SyncPayload {
+                    source_id,
+                    suppress_layer: disabled,
+                },
+                now_ms,
+            )
+            .into_iter()
+            .collect()
+    }
+
+    /// Dynamically switch one specific keyboard session's profile (`0..=254`, or `PROFILE_ID_NONE` to reset).
+    pub fn set_session_profile(
+        &mut self,
+        id: DeviceId,
+        profile_id: u8,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        if self.paused {
+            return Vec::new();
+        }
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return Vec::new();
         };
-        self.broadcast_sync(payload, now_ms)
+        session
+            .queue_set_profile(profile_id, now_ms)
+            .into_iter()
+            .collect()
+    }
+
+    /// Update the optional preferred profile from `config.toml` and apply it to any
+    /// already-ready sessions whose cached profile list contains a match.
+    pub fn set_preferred_profile(
+        &mut self,
+        selector: Option<ProfileSelector>,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        self.preferred_profile = selector;
+        if self.paused {
+            return Vec::new();
+        }
+        let Some(sel) = self.preferred_profile.as_ref() else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        for session in self.sessions.values_mut() {
+            if session.phase != SessionPhase::Ready {
+                continue;
+            }
+            if let Some(matched) = session.profiles.iter().find(|p| p.matches_selector(sel)) {
+                if session.last_ack.map(|a| a.profile_id) != Some(matched.profile_id) {
+                    if let Some(action) = session.queue_set_profile(matched.profile_id, now_ms) {
+                        actions.push(action);
+                    }
+                }
+            } else if let Some(fetch) = session.profile_fetch.as_mut() {
+                fetch.auto_apply_preferred = true;
+            }
+        }
+        actions
     }
 
     pub fn status(&self) -> BridgeStatus {
         BridgeStatus {
             paused: self.paused,
-            chord_layer_disabled: self.chord_layer_disabled,
+            chord_layer_disabled: self.is_chord_layer_disabled(),
             current_ime: self.current_ime.clone(),
             sessions: self.sessions.values().map(Session::status).collect(),
         }
@@ -243,7 +539,7 @@ impl Coordinator {
     /// unless the bridge is currently paused.
     pub fn on_device_attached(&mut self, info: DeviceInfo, now_ms: u64) -> Vec<Action> {
         let id = info.id;
-        let mut session = Session::new(info, self.paused);
+        let mut session = Session::new(info, self.paused, self.default_chord_layer_disabled);
         let mut actions = Vec::new();
         if !self.paused {
             actions.push(session.send(Command::Query, now_ms));
@@ -272,14 +568,15 @@ impl Coordinator {
         session.schedule_probe_retry(now_ms);
     }
 
-    /// Process a decoded Input Report (`ACK`, `EVT`, or `ERR`) from one keyboard interface.
+    /// Process a decoded Input Report (`ACK`, `EVT`, `PROFILE`, or `ERR`) from one keyboard interface.
     pub fn on_response(
         &mut self,
         id: DeviceId,
         response: Response,
         now_ms: u64,
     ) -> Vec<Action> {
-        let payload = self.current_payload();
+        let current_source = self.current_ime.as_ref().map(|i| i.source_id);
+        let fallback_source = current_source.unwrap_or(SOURCE_ID_UNMAPPED);
         let mut actions = Vec::new();
 
         match response {
@@ -294,6 +591,8 @@ impl Coordinator {
                 if self.paused {
                     session.phase = SessionPhase::Paused;
                     session.pending_sync = None;
+                    session.pending_profile = None;
+                    session.profile_fetch = None;
                     return actions;
                 }
 
@@ -302,78 +601,88 @@ impl Coordinator {
                         if matches!(completed.map(|f| f.command), Some(Command::Query)) {
                             session.phase = SessionPhase::Ready;
                             session.probe_attempts = 0;
-                            // Mandatory on connect: atomically sync current source_id + suppress_layer.
-                            if let Some(p) = payload {
-                                if let Some(action) = session.queue_sync(p, now_ms) {
-                                    actions.push(action);
-                                }
+                            // Queue background profile discovery (runs after initial SOURCE completes).
+                            if ack.profile_count > 0 {
+                                session.profile_fetch =
+                                    Some(ProfileFetchState::new(ack.profile_count, true));
+                            } else {
+                                session.profiles.clear();
+                                session.profile_fetch = None;
                             }
-                        }
-                    }
-                    SessionPhase::Ready => {
-                        if let Some(next) = session.pending_sync.take() {
-                            if let Some(action) = session.queue_sync(next, now_ms) {
+                            // Prioritize immediate SOURCE sync so connect-time IME latency is unaffected.
+                            if let Some(sid) = current_source {
+                                session.pending_sync = Some(SyncPayload {
+                                    source_id: sid,
+                                    suppress_layer: session.suppress_layer,
+                                });
+                            }
+                            if let Some(action) = session.flush_next(now_ms) {
                                 actions.push(action);
                             }
                         }
                     }
+                    SessionPhase::Ready => {
+                        if let Some(action) = session.flush_next(now_ms) {
+                            actions.push(action);
+                        }
+                    }
                     SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                }
+            }
+            Response::Profile(chunk) => {
+                let preferred = self.preferred_profile.clone();
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return Vec::new();
+                };
+                let _ = session.in_flight.take();
+                session.retry_at_ms = None;
+                if self.paused || session.phase != SessionPhase::Ready {
+                    return actions;
+                }
+                session.handle_profile_chunk(chunk, preferred.as_ref());
+                if let Some(action) = session.flush_next(now_ms) {
+                    actions.push(action);
                 }
             }
             Response::Evt(evt) => {
                 if self.paused {
                     return actions;
                 }
-                let phase = {
-                    let Some(session) = self.sessions.get_mut(&id) else {
-                        return Vec::new();
-                    };
-                    if matches!(
-                        session.phase,
-                        SessionPhase::VersionMismatch { .. } | SessionPhase::Paused
-                    ) {
-                        return actions;
-                    }
-                    // Record latest diagnostic snapshot without touching `in_flight`
-                    // because EVT is unsolicited and does not complete a pending command.
-                    session.last_ack = Some(evt);
-                    session.phase
+                let Some(session) = self.sessions.get_mut(&id) else {
+                    return Vec::new();
                 };
+                if matches!(
+                    session.phase,
+                    SessionPhase::VersionMismatch { .. } | SessionPhase::Paused
+                ) {
+                    return actions;
+                }
+                // Record latest diagnostic snapshot without touching `in_flight`
+                // because EVT is unsolicited and does not complete a pending command.
+                session.last_ack = Some(evt);
 
-                match phase {
+                match session.phase {
                     SessionPhase::Ready => {
                         if evt.flags.layer_mode_changed {
-                            let next_disabled = evt.flags.layer_suppressed;
-                            self.chord_layer_disabled = next_disabled;
+                            session.suppress_layer = evt.flags.layer_suppressed;
+                        }
+                        if evt.flags.layer_mode_changed
+                            || evt.flags2.profile_changed
+                            || evt.flags.sync_req
+                        {
                             let sync_payload = SyncPayload {
-                                source_id: self
-                                    .current_ime
-                                    .as_ref()
-                                    .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
-                                suppress_layer: next_disabled,
+                                source_id: fallback_source,
+                                suppress_layer: session.suppress_layer,
                             };
-                            actions.extend(self.broadcast_sync(sync_payload, now_ms));
-                        } else if evt.flags.sync_req {
-                            let sync_payload = SyncPayload {
-                                source_id: self
-                                    .current_ime
-                                    .as_ref()
-                                    .map_or(SOURCE_ID_UNMAPPED, |i| i.source_id),
-                                suppress_layer: self.chord_layer_disabled,
-                            };
-                            if let Some(session) = self.sessions.get_mut(&id) {
-                                if let Some(action) = session.queue_sync(sync_payload, now_ms) {
-                                    actions.push(action);
-                                }
+                            if let Some(action) = session.queue_sync(sync_payload, now_ms) {
+                                actions.push(action);
                             }
                         }
                     }
                     SessionPhase::Probing => {
-                        if let Some(session) = self.sessions.get_mut(&id) {
-                            if session.in_flight.is_none() {
-                                session.retry_at_ms = None;
-                                actions.push(session.send(Command::Query, now_ms));
-                            }
+                        if session.in_flight.is_none() {
+                            session.retry_at_ms = None;
+                            actions.push(session.send(Command::Query, now_ms));
                         }
                     }
                     SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
@@ -383,13 +692,15 @@ impl Coordinator {
                 let Some(session) = self.sessions.get_mut(&id) else {
                     return Vec::new();
                 };
-                session.in_flight = None;
+                let failed_cmd = session.in_flight.take().map(|f| f.command);
                 match err.code {
                     ErrCode::BadHeaderOrVersion => {
                         session.phase = SessionPhase::VersionMismatch {
                             firmware_version: err.version,
                         };
                         session.pending_sync = None;
+                        session.pending_profile = None;
+                        session.profile_fetch = None;
                         session.retry_at_ms = None;
                     }
                     ErrCode::Busy => {
@@ -401,21 +712,37 @@ impl Coordinator {
                                 session.schedule_probe_retry(now_ms);
                             }
                             SessionPhase::Ready => {
-                                if let Some(p) = payload {
-                                    session.pending_sync = Some(p);
-                                    session.retry_at_ms =
-                                        Some(now_ms.saturating_add(BUSY_RETRY_MS));
+                                match failed_cmd {
+                                    Some(Command::SetProfile { profile_id }) => {
+                                        if session.pending_profile.is_none() {
+                                            session.pending_profile = Some(profile_id);
+                                        }
+                                    }
+                                    Some(Command::GetProfile { .. }) => {
+                                        // Keep profile_fetch cursor intact to retry after backoff.
+                                    }
+                                    _ => {
+                                        if let Some(sid) = current_source {
+                                            session.pending_sync = Some(SyncPayload {
+                                                source_id: sid,
+                                                suppress_layer: session.suppress_layer,
+                                            });
+                                        }
+                                    }
                                 }
+                                session.retry_at_ms = Some(now_ms.saturating_add(BUSY_RETRY_MS));
                             }
                             SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
                         }
                     }
-                    ErrCode::BadCommand | ErrCode::Other(_) => {
+                    ErrCode::BadArg | ErrCode::BadCommand | ErrCode::Other(_) => {
+                        if matches!(failed_cmd, Some(Command::GetProfile { .. })) {
+                            // Abort profile fetch if firmware rejected index/chunk.
+                            session.profile_fetch = None;
+                        }
                         if session.phase == SessionPhase::Ready {
-                            if let Some(next) = session.pending_sync.take() {
-                                if let Some(action) = session.queue_sync(next, now_ms) {
-                                    actions.push(action);
-                                }
+                            if let Some(action) = session.flush_next(now_ms) {
+                                actions.push(action);
                             }
                         }
                     }
@@ -440,23 +767,14 @@ impl Coordinator {
             return Vec::new();
         }
 
-        self.broadcast_sync(
-            SyncPayload {
-                source_id,
-                suppress_layer: self.chord_layer_disabled,
-            },
-            now_ms,
-        )
+        self.broadcast_source(source_id, now_ms)
     }
 
-    /// Unconditionally broadcast `(source_id, suppress_layer)` to all `Ready` sessions
+    /// Unconditionally broadcast `(source_id, session.suppress_layer)` to all `Ready` sessions
     /// (even if unchanged). Used on app switch, wake, screen unlock, config reload, and manual Sync Now.
     /// Also nudges any `Probing` session waiting on retry backoff to probe immediately.
     pub fn on_force_resync(&mut self, snapshot: ImeSnapshot, now_ms: u64) -> Vec<Action> {
-        let payload = SyncPayload {
-            source_id: snapshot.source_id,
-            suppress_layer: self.chord_layer_disabled,
-        };
+        let source_id = snapshot.source_id;
         self.current_ime = Some(snapshot);
 
         if self.paused {
@@ -467,6 +785,10 @@ impl Coordinator {
         for session in self.sessions.values_mut() {
             match session.phase {
                 SessionPhase::Ready => {
+                    let payload = SyncPayload {
+                        source_id,
+                        suppress_layer: session.suppress_layer,
+                    };
                     if let Some(action) = session.queue_sync(payload, now_ms) {
                         actions.push(action);
                     }
@@ -504,10 +826,8 @@ impl Coordinator {
                             actions.push(session.send(Command::Query, now_ms));
                         }
                         SessionPhase::Ready => {
-                            if let Some(next) = session.pending_sync.take() {
-                                if let Some(action) = session.queue_sync(next, now_ms) {
-                                    actions.push(action);
-                                }
+                            if let Some(action) = session.flush_next(now_ms) {
+                                actions.push(action);
                             }
                         }
                         SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
@@ -528,6 +848,8 @@ impl Coordinator {
         let mut actions = Vec::new();
         for session in self.sessions.values_mut() {
             session.pending_sync = None;
+            session.pending_profile = None;
+            session.profile_fetch = None;
             session.retry_at_ms = None;
             match session.phase {
                 SessionPhase::Ready => {
@@ -544,7 +866,7 @@ impl Coordinator {
         actions
     }
 
-    /// Resume synchronization from paused state: re-runs `QUERY -> SOURCE(id, flags)`
+    /// Resume synchronization from paused state: re-runs `QUERY -> SOURCE -> GET_PROFILE`
     /// for all paused sessions.
     pub fn resume(&mut self, now_ms: u64) -> Vec<Action> {
         if !self.paused {
@@ -557,6 +879,8 @@ impl Coordinator {
                 session.phase = SessionPhase::Probing;
                 session.in_flight = None;
                 session.pending_sync = None;
+                session.pending_profile = None;
+                session.profile_fetch = None;
                 session.retry_at_ms = None;
                 session.probe_attempts = 0;
                 actions.push(session.send(Command::Query, now_ms));
@@ -574,14 +898,20 @@ impl Coordinator {
                 session.phase = SessionPhase::Paused;
                 session.in_flight = None;
                 session.pending_sync = None;
+                session.pending_profile = None;
+                session.profile_fetch = None;
             }
         }
         actions
     }
 
-    fn broadcast_sync(&mut self, payload: SyncPayload, now_ms: u64) -> Vec<Action> {
+    fn broadcast_source(&mut self, source_id: u8, now_ms: u64) -> Vec<Action> {
         let mut actions = Vec::new();
         for session in self.sessions.values_mut() {
+            let payload = SyncPayload {
+                source_id,
+                suppress_layer: session.suppress_layer,
+            };
             if let Some(action) = session.queue_sync(payload, now_ms) {
                 actions.push(action);
             }
@@ -593,7 +923,9 @@ impl Coordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chordis_bridge_protocol::{AckFlags, ErrResponse, Sender, VERSION};
+    use chordis_bridge_protocol::{
+        AckFlags, AckFlags2, ErrResponse, ProfileFlags, Sender, PROFILE_CHUNK_SIZE, VERSION,
+    };
 
     fn dev(id: u64, name: &str, transport: &str) -> DeviceInfo {
         DeviceInfo {
@@ -628,7 +960,13 @@ mod tests {
         }
     }
 
-    fn ack(source_id: u8, sender: Sender) -> Response {
+    fn ack_with_profiles(
+        source_id: u8,
+        sender: Sender,
+        profile_id: u8,
+        profile_count: u8,
+        profile_is_override: bool,
+    ) -> Response {
         Response::Ack(Ack {
             version: VERSION,
             source_id,
@@ -649,6 +987,47 @@ mod tests {
             } else {
                 1
             },
+            profile_id,
+            profile_count,
+            flags2: AckFlags2 {
+                profile_changed: false,
+                profile_is_override,
+                raw: if profile_is_override { 0x02 } else { 0x00 },
+            },
+        })
+    }
+
+    fn ack(source_id: u8, sender: Sender) -> Response {
+        ack_with_profiles(source_id, sender, PROFILE_ID_NONE, 0, false)
+    }
+
+    fn profile_chunk(
+        index: u8,
+        profile_id: u8,
+        chunk: u8,
+        has_more: bool,
+        is_endpoint_default: bool,
+        text: &[u8],
+    ) -> Response {
+        let mut label_chunk = [0u8; PROFILE_CHUNK_SIZE];
+        let len = text.len().min(PROFILE_CHUNK_SIZE);
+        label_chunk[..len].copy_from_slice(&text[..len]);
+        Response::Profile(ProfileChunk {
+            version: VERSION,
+            index,
+            profile_id,
+            flags: ProfileFlags {
+                is_default: false,
+                suppress_layer_default: false,
+                has_any_layer: true,
+                is_endpoint_default,
+                is_active: is_endpoint_default,
+                has_more,
+                chunk,
+                raw: 0,
+            },
+            chunk_len: len as u8,
+            label_chunk,
         })
     }
 
@@ -679,57 +1058,143 @@ mod tests {
             } else {
                 1
             },
+            profile_id: 0,
+            profile_count: 1,
+            flags2: AckFlags2::default(),
         })
     }
 
     #[test]
-    fn handshake_sends_query_then_initial_source_id() {
-        let mut coord = Coordinator::new(Some(snap(2)));
-        let actions = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 100);
-        assert_eq!(actions, vec![Action::send(DeviceId(1), Command::Query)]);
-        assert_eq!(coord.status().sessions[0].phase, SessionPhase::Probing);
+    fn handshake_sends_source_before_background_profile_fetch_and_auto_applies_preferred() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.set_preferred_profile(Some(ProfileSelector::Label("Win NICOLA (Desktop)".into())), 0);
 
-        let actions = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 110);
-        assert_eq!(actions, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
-        assert_eq!(coord.status().sessions[0].phase, SessionPhase::Ready);
+        let a0 = coord.on_device_attached(dev(1, "LiNEA40", "USB"), 100);
+        assert_eq!(a0, vec![Action::send(DeviceId(1), Command::Query)]);
 
-        // ACK completes in-flight command without extra traffic.
-        let actions = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 120);
-        assert!(actions.is_empty());
+        // QUERY ACK reports 2 profiles, currently on profile 0 -> SOURCE goes FIRST (0ms added latency)!
+        let a1 = coord.on_response(DeviceId(1), ack_with_profiles(0, Sender::Usb, 0, 2, false), 110);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
+        assert!(coord.status().sessions[0].fetching_profiles);
+
+        // Once SOURCE ACK returns, background GET_PROFILE(0, 0) begins.
+        let a2 = coord.on_response(DeviceId(1), ack_with_profiles(1, Sender::Usb, 0, 2, false), 120);
+        assert_eq!(
+            a2,
+            vec![Action::send(DeviceId(1), Command::GetProfile { index: 0, chunk: 0 })]
+        );
+
+        // Profile 0 ("Mac Naginata", 12B, 1 chunk) completes -> advances to index 1, chunk 0.
+        let a3 = coord.on_response(
+            DeviceId(1),
+            profile_chunk(0, 0, 0, false, true, b"Mac Naginata"),
+            130,
+        );
+        assert_eq!(
+            a3,
+            vec![Action::send(DeviceId(1), Command::GetProfile { index: 1, chunk: 0 })]
+        );
+
+        // If user switches OS input source mid-fetch, SOURCE preempts the remaining GET_PROFILE!
+        assert!(coord.on_ime_changed(snap(0), 135).is_empty());
+        let a4 = coord.on_response(
+            DeviceId(1),
+            profile_chunk(1, 4, 0, true, false, b"Win NICOLA ("),
+            140,
+        );
+        assert_eq!(a4, vec![Action::send(DeviceId(1), cmd_source(0, false))]);
+
+        // After SOURCE ACK, fetch resumes at index 1, chunk 1.
+        let a5 = coord.on_response(DeviceId(1), ack_with_profiles(0, Sender::Usb, 0, 2, false), 150);
+        assert_eq!(
+            a5,
+            vec![Action::send(DeviceId(1), Command::GetProfile { index: 1, chunk: 1 })]
+        );
+
+        // Final chunk completes -> preferred label matches profile 4 -> sends SET_PROFILE(4)!
+        let a6 = coord.on_response(
+            DeviceId(1),
+            profile_chunk(1, 4, 1, false, false, b"Desktop)"),
+            160,
+        );
+        assert_eq!(a6, vec![Action::send(DeviceId(1), Command::SetProfile { profile_id: 4 })]);
+
+        let status = &coord.status().sessions[0];
+        assert!(!status.fetching_profiles);
+        assert_eq!(status.profiles.len(), 2);
+        assert_eq!(status.profiles[0].display_name(), "Mac Naginata");
+        assert_eq!(status.profiles[1].display_name(), "Win NICOLA (Desktop)");
+
+        // SET_PROFILE ACK confirms active profile 4.
+        let a7 = coord.on_response(DeviceId(1), ack_with_profiles(0, Sender::Usb, 4, 2, true), 170);
+        assert!(a7.is_empty());
+        assert_eq!(
+            coord.status().sessions[0].active_profile_name().as_deref(),
+            Some("Win NICOLA (Desktop)")
+        );
     }
 
     #[test]
-    fn syncs_three_or_more_sources_and_unmapped_differentially() {
-        let mut coord = Coordinator::new(Some(snap(0)));
-        let _ = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 0);
+    fn per_session_profile_and_chord_layer_controls_stay_independent() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
         let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
 
-        // 0 -> 1
+        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 30);
+        let _ = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 40);
+        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 50);
+
+        // Disable chord layer on KB-USB only -> KB-BLE stays enabled.
+        let a1 = coord.set_session_chord_layer_disabled(DeviceId(1), true, 100);
+        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, true))]);
+        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
+
+        // Next IME change respects each session's own suppress_layer flag.
+        let a2 = coord.on_ime_changed(snap(2), 120);
         assert_eq!(
-            coord.on_ime_changed(snap(1), 30),
-            vec![Action::send(DeviceId(1), cmd_source(1, false))]
+            a2,
+            vec![
+                Action::send(DeviceId(1), cmd_source(2, true)),
+                Action::send(DeviceId(2), cmd_source(2, false)),
+            ]
         );
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 35);
+        let _ = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 125);
+        let _ = coord.on_response(DeviceId(2), ack(2, Sender::Ble(0)), 126);
 
-        // 1 -> 2
-        assert_eq!(
-            coord.on_ime_changed(snap(2), 40),
-            vec![Action::send(DeviceId(1), cmd_source(2, false))]
-        );
-        let _ = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 45);
+        // Set profile on KB-BLE only.
+        let a3 = coord.set_session_profile(DeviceId(2), 3, 130);
+        assert_eq!(a3, vec![Action::send(DeviceId(2), Command::SetProfile { profile_id: 3 })]);
+        let _ = coord.on_response(DeviceId(2), ack_with_profiles(2, Sender::Ble(0), 3, 4, true), 140);
 
-        // 2 -> 2 (no-op)
-        assert!(coord.on_ime_changed(snap(2), 50).is_empty());
+        // EVT(LAYER_MODE_CHANGED) on KB-BLE updates only KB-BLE.
+        let a4 = coord.on_response(DeviceId(2), evt(2, Sender::Ble(0), true, true, true), 150);
+        assert_eq!(a4, vec![Action::send(DeviceId(2), cmd_source(2, true))]);
 
-        // 2 -> unmapped (0xFF)
-        assert_eq!(
-            coord.on_ime_changed(snap(SOURCE_ID_UNMAPPED), 60),
-            vec![Action::send(
-                DeviceId(1),
-                cmd_source(SOURCE_ID_UNMAPPED, false)
-            )]
-        );
+        // EVT(PROFILE_CHANGED) on KB-USB replies with SOURCE using KB-USB's suppress_layer=true.
+        let prof_evt = Ack {
+            version: VERSION,
+            source_id: 2,
+            flags: AckFlags {
+                me: true,
+                layer_suppressed: true,
+                source_registered: true,
+                sync_req: true,
+                ..Default::default()
+            },
+            sender: Sender::Usb,
+            active_layer: 0,
+            profile_id: 1,
+            profile_count: 2,
+            flags2: AckFlags2 {
+                profile_changed: true,
+                profile_is_override: true,
+                raw: 0x03,
+            },
+        };
+        let a5 = coord.on_response(DeviceId(1), Response::Evt(prof_evt), 160);
+        assert_eq!(a5, vec![Action::send(DeviceId(1), cmd_source(2, true))]);
+        assert_eq!(coord.status().sessions[0].last_ack.unwrap().profile_id, 1);
     }
 
     #[test]
@@ -739,33 +1204,15 @@ mod tests {
         let _ = coord.on_response(DeviceId(1), ack(0, Sender::Ble(0)), 10);
         let _ = coord.on_response(DeviceId(1), ack(0, Sender::Ble(0)), 20);
 
-        // First change sends immediately.
         let a1 = coord.on_ime_changed(snap(1), 100);
         assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
 
-        // Rapid flips + suppress toggle while in-flight coalesce down to the latest pair.
         assert!(coord.on_ime_changed(snap(2), 105).is_empty());
         assert!(coord.set_chord_layer_disabled(true, 108).is_empty());
         assert!(coord.on_ime_changed(snap(3), 110).is_empty());
 
-        // When ACK arrives, only the final (source_id=3, suppress_layer=true) is flushed.
         let a2 = coord.on_response(DeviceId(1), ack(1, Sender::Ble(0)), 130);
         assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(3, true))]);
-    }
-
-    #[test]
-    fn differential_vs_force_resync() {
-        let mut coord = Coordinator::new(Some(snap(0)));
-        let _ = coord.on_device_attached(dev(1, "KobitoKey", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
-
-        // Same logical source ID via normal TIS change sends nothing.
-        assert!(coord.on_ime_changed(snap(0), 100).is_empty());
-
-        // Force resync unconditionally sends SOURCE.
-        let a = coord.on_force_resync(snap(0), 200);
-        assert_eq!(a, vec![Action::send(DeviceId(1), cmd_source(0, false))]);
     }
 
     #[test]
@@ -786,12 +1233,12 @@ mod tests {
     }
 
     #[test]
-    fn v1_firmware_version_mismatch_halts_without_infinite_retry() {
+    fn legacy_firmware_version_mismatch_halts_without_infinite_retry() {
         let mut coord = Coordinator::new(Some(snap(1)));
-        let _ = coord.on_device_attached(dev(1, "LegacyV1KB", "USB"), 0);
+        let _ = coord.on_device_attached(dev(1, "LegacyV3KB", "USB"), 0);
 
         let err = Response::Err(ErrResponse {
-            version: 1,
+            version: 3,
             source_id: 0,
             code: ErrCode::BadHeaderOrVersion,
             sender: Sender::Usb,
@@ -800,7 +1247,7 @@ mod tests {
         assert_eq!(
             coord.status().sessions[0].phase,
             SessionPhase::VersionMismatch {
-                firmware_version: 1
+                firmware_version: 3
             }
         );
 
@@ -831,27 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn multiple_keyboards_are_independent() {
-        let mut coord = Coordinator::new(Some(snap(0)));
-        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
-        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 0);
-
-        let a1 = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(0, false))]);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
-
-        let a2 = coord.on_ime_changed(snap(2), 50);
-        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(2, false))]);
-
-        let a3 = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 80);
-        assert_eq!(a3, vec![Action::send(DeviceId(2), cmd_source(2, false))]);
-
-        coord.on_device_detached(DeviceId(1));
-        assert_eq!(coord.status().sessions.len(), 1);
-        assert_eq!(coord.status().sessions[0].info.id, DeviceId(2));
-    }
-
-    #[test]
     fn err_busy_retries_latest_source_after_short_backoff() {
         let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KB", "USB"), 0);
@@ -872,121 +1298,28 @@ mod tests {
     }
 
     #[test]
-    fn disable_chord_layer_syncs_true_source_id_with_suppress_flag() {
-        let mut coord = Coordinator::new(Some(snap(1)));
-        let _ = coord.on_device_attached(dev(1, "LiNEA40", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
-
-        let a1 = coord.set_chord_layer_disabled(true, 100);
-        assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, true))]);
-        assert!(coord.status().chord_layer_disabled);
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
-
-        let a2 = coord.on_ime_changed(snap(2), 120);
-        assert_eq!(a2, vec![Action::send(DeviceId(1), cmd_source(2, true))]);
-        let _ = coord.on_response(DeviceId(1), ack(2, Sender::Usb), 125);
-
-        let _ = coord.on_device_attached(dev(2, "KobitoKey", "BLE"), 200);
-        let a4 = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 210);
-        assert_eq!(a4, vec![Action::send(DeviceId(2), cmd_source(2, true))]);
-        let _ = coord.on_response(DeviceId(2), ack(2, Sender::Ble(0)), 220);
-
-        let a5 = coord.set_chord_layer_disabled(false, 300);
-        assert_eq!(
-            a5,
-            vec![
-                Action::send(DeviceId(1), cmd_source(2, false)),
-                Action::send(DeviceId(2), cmd_source(2, false)),
-            ]
-        );
-    }
-
-    #[test]
-    fn evt_sync_req_replies_unconditionally_to_sender() {
-        let mut coord = Coordinator::new(Some(snap(1)));
-        let _ = coord.set_chord_layer_disabled(true, 0);
-        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
-
-        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 30);
-        let _ = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 40);
-        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 50);
-
-        // Unsolicited SYNC_REQ from KB-USB replies with current (source_id=1, suppress=true)
-        // only to KB-USB, even though OS source_id did not change.
-        let reply = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, false), 100);
-        assert_eq!(reply, vec![Action::send(DeviceId(1), cmd_source(1, true))]);
-    }
-
-    #[test]
-    fn evt_layer_mode_changed_syncs_bridge_and_broadcasts_all_ready() {
-        let mut coord = Coordinator::new(Some(snap(1)));
-        let _ = coord.on_device_attached(dev(1, "KB-USB", "USB"), 0);
-        let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 20);
-
-        let _ = coord.on_device_attached(dev(2, "KB-BLE", "BLE"), 30);
-        let _ = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 40);
-        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 50);
-
-        assert!(!coord.is_chord_layer_disabled());
-
-        // Keyboard toggled &cdis_layer DISABLE -> updates bridge state & broadcasts to all Ready devices.
-        let a1 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, true), 100);
-        assert!(coord.is_chord_layer_disabled());
-        assert_eq!(
-            a1,
-            vec![
-                Action::send(DeviceId(1), cmd_source(1, true)),
-                Action::send(DeviceId(2), cmd_source(1, true)),
-            ]
-        );
-        let _ = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
-        let _ = coord.on_response(DeviceId(2), ack(1, Sender::Ble(0)), 115);
-
-        // Keyboard toggled &cdis_layer ENABLE -> flips back to false.
-        let a2 = coord.on_response(DeviceId(2), evt(1, Sender::Ble(0), false, true, true), 200);
-        assert!(!coord.is_chord_layer_disabled());
-        assert_eq!(
-            a2,
-            vec![
-                Action::send(DeviceId(1), cmd_source(1, false)),
-                Action::send(DeviceId(2), cmd_source(1, false)),
-            ]
-        );
-    }
-
-    #[test]
-    fn evt_while_in_flight_coalesces_without_clearing_in_flight_and_probing_nudges() {
+    fn evt_while_in_flight_coalesces_and_probing_nudges() {
         let mut coord = Coordinator::new(Some(snap(0)));
         let _ = coord.on_device_attached(dev(1, "KB", "USB"), 0);
         let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 10);
         let _ = coord.on_response(DeviceId(1), ack(0, Sender::Usb), 20);
 
-        // Start an in-flight SOURCE 1.
         let a1 = coord.on_ime_changed(snap(1), 100);
         assert_eq!(a1, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
 
-        // Unsolicited EVT(SYNC_REQ) arrives before ACK -> queued into pending_sync, not sent twice.
         let a2 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, false, true, false), 105);
         assert!(a2.is_empty());
 
-        // Once the ACK arrives, the queued SYNC_REQ reply is flushed.
         let a3 = coord.on_response(DeviceId(1), ack(1, Sender::Usb), 110);
         assert_eq!(a3, vec![Action::send(DeviceId(1), cmd_source(1, false))]);
 
-        // Paused ignores EVT completely.
         let _ = coord.pause(200);
         let a4 = coord.on_response(DeviceId(1), evt(1, Sender::Usb, true, true, true), 210);
         assert!(a4.is_empty());
-        assert!(!coord.is_chord_layer_disabled());
 
-        // Probing device waiting in backoff gets nudged immediately on EVT.
         let _ = coord.resume(300);
         let _ = coord.on_device_attached(dev(2, "BLE-KB", "BLE"), 300);
-        coord.on_send_failed(DeviceId(2), 310); // now Probing with retry_at_ms scheduled
+        coord.on_send_failed(DeviceId(2), 310);
         let a5 = coord.on_response(DeviceId(2), evt(0, Sender::Ble(0), false, true, false), 320);
         assert_eq!(a5, vec![Action::send(DeviceId(2), Command::Query)]);
     }

@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use chordis_bridge_core::{
-    generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, ImeSnapshot,
+    generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, DeviceId, ImeSnapshot,
     InputSourceConfig, InputSourceSlot, OsInputSourceContext,
 };
-use chordis_bridge_protocol::{decode_response, SOURCE_ID_UNMAPPED};
+use chordis_bridge_protocol::{decode_response, Response, PROFILE_ID_NONE, SOURCE_ID_UNMAPPED};
 
 use crate::ime::ImeTrigger;
 use crate::log;
@@ -46,6 +46,7 @@ impl BridgeRuntime {
         let initial_disabled = cli_disable_chord_layer.unwrap_or(config.disable_chord_layer);
         let mut coordinator = Coordinator::new(None);
         let _ = coordinator.set_chord_layer_disabled(initial_disabled, 0);
+        let _ = coordinator.set_preferred_profile(config.profile.clone(), 0);
 
         Self {
             start: Instant::now(),
@@ -120,6 +121,7 @@ impl BridgeRuntime {
 
         let generated = Config {
             disable_chord_layer: self.config.disable_chord_layer,
+            profile: self.config.profile.clone(),
             input_sources: InputSourceConfig {
                 slots: self.auto_slots.clone(),
             },
@@ -142,11 +144,18 @@ impl BridgeRuntime {
                     let disable_changed =
                         cfg.disable_chord_layer != self.coordinator.is_chord_layer_disabled();
                     let disabled = cfg.disable_chord_layer;
+                    let profile_changed =
+                        cfg.profile.as_ref() != self.coordinator.preferred_profile();
+                    let next_profile = cfg.profile.clone();
                     self.config = cfg;
                     self.log(&format!("reloaded config from {}", path.display()));
+                    let now = self.now_ms();
                     if disable_changed {
-                        let now = self.now_ms();
                         let actions = self.coordinator.set_chord_layer_disabled(disabled, now);
+                        self.dispatch(actions, transport);
+                    }
+                    if profile_changed {
+                        let actions = self.coordinator.set_preferred_profile(next_profile, now);
                         self.dispatch(actions, transport);
                     }
                 }
@@ -169,6 +178,62 @@ impl BridgeRuntime {
             }
         ));
         let actions = self.coordinator.set_chord_layer_disabled(next, now);
+        self.dispatch(actions, transport);
+    }
+
+    pub fn toggle_session_chord_layer_disabled(
+        &mut self,
+        device_id: DeviceId,
+        transport: &dyn HidTransport,
+    ) {
+        let current = self
+            .coordinator
+            .status()
+            .sessions
+            .iter()
+            .find(|s| s.info.id == device_id)
+            .map(|s| s.suppress_layer);
+        let Some(cur) = current else {
+            return;
+        };
+        let next = !cur;
+        let now = self.now_ms();
+        log::info(&format!(
+            "dev={} chord input layer {}",
+            device_id.0,
+            if next {
+                "disabled (default layout)"
+            } else {
+                "enabled"
+            }
+        ));
+        let actions = self
+            .coordinator
+            .set_session_chord_layer_disabled(device_id, next, now);
+        self.dispatch(actions, transport);
+    }
+
+    pub fn set_session_profile(
+        &mut self,
+        device_id: DeviceId,
+        profile_id: u8,
+        transport: &dyn HidTransport,
+    ) {
+        let now = self.now_ms();
+        if profile_id == PROFILE_ID_NONE {
+            log::info(&format!(
+                "dev={} reset profile to keyboard default",
+                device_id.0
+            ));
+        } else {
+            log::info(&format!(
+                "dev={} switch profile -> #{}",
+                device_id.0, profile_id
+            ));
+        }
+        let actions = self
+            .coordinator
+            .set_session_profile(device_id, profile_id, now);
         self.dispatch(actions, transport);
     }
 
@@ -249,20 +314,26 @@ impl BridgeRuntime {
             HidEvent::Report { device_id, data } => match decode_response(&data) {
                 Ok(rsp) => {
                     self.log(&format!("rx dev={} {:?}", device_id.0, rsp));
-                    let prev_disabled = self.coordinator.is_chord_layer_disabled();
-                    let actions = self.coordinator.on_response(device_id, rsp, now);
-                    let next_disabled = self.coordinator.is_chord_layer_disabled();
-                    if prev_disabled != next_disabled {
-                        log::info(&format!(
-                            "keyboard dev={} toggled Chord Input layer mode: {}",
-                            device_id.0,
-                            if next_disabled {
-                                "disabled (default layout)"
-                            } else {
-                                "enabled"
-                            }
-                        ));
+                    if let Response::Evt(evt) = rsp {
+                        if evt.flags.layer_mode_changed {
+                            log::info(&format!(
+                                "keyboard dev={} toggled Chord Input layer mode: {}",
+                                device_id.0,
+                                if evt.flags.layer_suppressed {
+                                    "disabled (default layout)"
+                                } else {
+                                    "enabled"
+                                }
+                            ));
+                        }
+                        if evt.flags2.profile_changed {
+                            log::info(&format!(
+                                "keyboard dev={} switched profile -> #{}",
+                                device_id.0, evt.profile_id
+                            ));
+                        }
                     }
+                    let actions = self.coordinator.on_response(device_id, rsp, now);
                     self.dispatch(actions, transport);
                 }
                 Err(err) => {
