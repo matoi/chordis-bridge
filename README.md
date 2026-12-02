@@ -55,11 +55,27 @@ brew install matoi/tap/chordis-bridge
 
 This builds `chordis-bridge` from source locally (no Gatekeeper warning, no TCC permissions needed) and packages `ChordisBridge.app` alongside the `chordis-bridge` CLI.
 
-Link the app bundle into `~/Applications` (stays up to date across `brew upgrade`) and launch it:
+Place `ChordisBridge.app` in `~/Applications` (or `/Applications`) using one of the following methods, then launch it:
+
+- **Finder Alias** (Spotlight & app icon support without duplicating files; fails loudly once `brew upgrade` removes the old keg instead of silently running a stale copy — recreate after `brew upgrade`):
+  ```bash
+  mkdir -p ~/Applications
+  rm -rf ~/Applications/ChordisBridge.app
+  osascript -e "tell application \"Finder\" to make alias file to posix file \"$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app\" at posix file \"$HOME/Applications\" with properties {name:\"ChordisBridge.app\"}"
+  ```
+- **Copy** (best Spotlight & app icon integration; re-copy after `brew upgrade`, otherwise the stale copy keeps running unnoticed):
+  ```bash
+  mkdir -p ~/Applications
+  rm -rf ~/Applications/ChordisBridge.app
+  cp -R "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/
+  ```
+- **Symlink** (automatically follows `brew upgrade`, though Spotlight and app icon display may not work properly):
+  ```bash
+  mkdir -p ~/Applications
+  ln -sfn "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/ChordisBridge.app
+  ```
 
 ```bash
-mkdir -p ~/Applications
-ln -sfn "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/ChordisBridge.app
 open ~/Applications/ChordisBridge.app
 ```
 
@@ -71,7 +87,7 @@ Useful commands:
 # Tail logs (written automatically when launched as ChordisBridge.app)
 tail -f ~/Library/Logs/chordis-bridge.log
 
-# Upgrade (relaunch the app after upgrading)
+# Upgrade (re-copy or recreate the Finder Alias if used, then relaunch the app)
 brew upgrade chordis-bridge
 ```
 
