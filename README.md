@@ -40,8 +40,9 @@ Version compatibility: `chordis-bridge v0.4.x` pairs with `zmk-chord-input-syste
   - `CMD_SET_PROFILE (0x04)`: `byte 4` = `profile_id` (`0..=254`, or `0xFF` = reset to keyboard DT default)
   - `CMD_GET_PROFILE (0x05)`: `byte 4` = `index`, `byte 5` = `chunk` (`0` or `1`, 12-byte UTF-8 label chunks up to 24 bytes)
 - **Keyboard → Host**:
-  - `RSP_ACK (0x01)` / `RSP_EVT (0x02)`: `source_id`, `flags`, `sender`, `active_layer`, `profile_id`, `profile_count`, `flags2` (`PROFILE_CHANGED`, `PROFILE_IS_OVERRIDE`)
+  - `RSP_ACK (0x01)` / `RSP_EVT (0x02)`: `source_id`, `flags`, `sender`, `active_layer`, `profile_id`, `profile_count`, `flags2` (`PROFILE_CHANGED`, `PROFILE_IS_OVERRIDE`, `CAP_TRACE`, `TRACE_ACTIVE`)
   - `RSP_PROFILE (0x03)`: profile metadata + 12-byte UTF-8 label chunk
+  - `RSP_TRACE (0x04)` (v4 backwards-compatible extension, opt-in via `CMD_TRACE_CTL (0x06)`): live keystroke timing telemetry (combo gap/rollover/reject, thumb postfix/sequential/3-key, built-in hold-tap resolution) without reflashing firmware. Emits zero packets when inactive and auto-disables on lease expiry, disconnect, endpoint switch, or `BYE`.
   - Unsolicited `RSP_EVT` reports let keyboards mirror standalone `&cdis_layer` / `&cdis_prof` changes to the menu bar UI and run on-demand liveness probes (`SYNC_REQ`) for automatic fallback if the bridge exits abnormally.
   - On connect, `chordis-bridge` sends `QUERY` and immediately prioritizes `SOURCE` before fetching profile labels in the background (`GET_PROFILE`), adding zero latency to initial IME synchronization.
 
@@ -78,6 +79,10 @@ cargo build --release
 
 # Run in terminal with verbose protocol/source logging (useful for hardware testing)
 ./target/release/chordis-bridge --headless --debug
+
+# Stream and summarize live keystroke timing (works while menu bar daemon is running)
+./target/release/chordis-bridge --trace-timing
+./target/release/chordis-bridge --trace-timing --trace-only combo,thumb --trace-jsonl /tmp/timing.jsonl
 ```
 
 ### CLI Options
@@ -93,6 +98,12 @@ cargo build --release
 | `--generate-config` | Print a `config.toml` generated from currently enabled macOS input sources, then exit |
 | `--write-config` | Write the auto-generated `config.toml` to `--config` path (fails if file exists unless `--force` is given) |
 | `--force` | Allow `--write-config` to overwrite an existing config file |
+| `--trace-timing` | Stream and summarize live keystroke timing telemetry (no firmware reflash needed; connects to running daemon via Unix socket IPC or falls back to standalone HID mode) |
+| `--trace-only <CATS>` | Filter timing trace categories: `combo`, `thumb`, `ht` (comma-separated, default: all) |
+| `--trace-device <NAME>` | Filter timing trace to a matching keyboard name, transport (`USB`/`BLE`), or numeric id |
+| `--trace-anon` | Mask physical positions and kana IDs on the keyboard during timing trace |
+| `--trace-quiet` | Suppress per-event lines and print only the final summary on exit |
+| `--trace-jsonl <PATH>` | Write raw timing trace events to `PATH` as JSON Lines |
 | `--log-file <PATH>` | Write timestamped logs (`YYYY-MM-DD HH:MM:SS.mmm`) to `PATH` with automatic rotation |
 | `--log-max-bytes <N>` | Rotate log file after `N` bytes (default: `1048576` = 1 MiB, keeps 1 backup `.1`) |
 | `--version`, `-V` | Show version information |

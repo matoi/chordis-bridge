@@ -25,6 +25,7 @@ use crate::ime::ImeTrigger;
 use crate::launch_agent::macos as launch_agent;
 use crate::log;
 use crate::runtime::{format_source_id, BridgeRuntime};
+use crate::trace_ipc::{ignore_sigpipe, TraceIpcServer};
 use crate::transport::macos::MacosHidTransport;
 use crate::transport::HidEvent;
 use crate::CliOptions;
@@ -35,7 +36,7 @@ const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 
 extern "C" {
-    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn signal(sig: i32, handler: usize) -> usize;
 }
 
 extern "C" fn handle_exit_signal(_sig: i32) {
@@ -44,8 +45,8 @@ extern "C" fn handle_exit_signal(_sig: i32) {
 
 fn install_signal_handlers() {
     unsafe {
-        signal(SIGINT, handle_exit_signal);
-        signal(SIGTERM, handle_exit_signal);
+        signal(SIGINT, handle_exit_signal as *const () as usize);
+        signal(SIGTERM, handle_exit_signal as *const () as usize);
     }
 }
 
@@ -63,6 +64,7 @@ enum MenuCommand {
 struct AppState {
     runtime: BridgeRuntime,
     transport: Option<MacosHidTransport>,
+    trace_ipc: Option<TraceIpcServer>,
     status_item: Option<Retained<NSStatusItem>>,
     menu_actions: Vec<MenuCommand>,
     mtm: MainThreadMarker,
@@ -121,9 +123,15 @@ define_class!(
             {
                 let mut state = self.ivars().state.borrow_mut();
                 let AppState {
-                    runtime, transport, ..
+                    runtime,
+                    transport,
+                    trace_ipc,
+                    ..
                 } = &mut *state;
                 if let Some(transport) = transport.as_ref() {
+                    if let Some(ipc) = trace_ipc.as_mut() {
+                        let _ = ipc.poll(runtime, transport);
+                    }
                     runtime.tick(transport);
                 }
             }
@@ -322,16 +330,31 @@ impl BridgeTarget {
     }
 
     fn handle_hid_event(&self, event: HidEvent) {
-        {
+        let should_refresh = {
             let mut state = self.ivars().state.borrow_mut();
             let AppState {
-                runtime, transport, ..
+                runtime,
+                transport,
+                trace_ipc,
+                ..
             } = &mut *state;
             if let Some(transport) = transport.as_ref() {
-                runtime.handle_hid(event, transport);
+                if let Some((info, raw)) = runtime.handle_hid(event, transport) {
+                    if let Some(ipc) = trace_ipc.as_mut() {
+                        ipc.broadcast_trace(&info, &raw, runtime, transport)
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            } else {
+                false
             }
+        };
+        if should_refresh {
+            self.ivars().state.borrow_mut().refresh_ui(self);
         }
-        self.ivars().state.borrow_mut().refresh_ui(self);
     }
 
     fn perform_quit(&self) {
@@ -340,9 +363,11 @@ impl BridgeTarget {
             let AppState {
                 runtime,
                 transport,
+                trace_ipc,
                 mtm,
                 ..
             } = &mut *state;
+            *trace_ipc = None;
             if let Some(transport) = transport.as_ref() {
                 runtime.shutdown(transport);
             }
@@ -357,6 +382,7 @@ impl BridgeTarget {
 
 pub fn run(opts: CliOptions) -> Result<(), String> {
     install_signal_handlers();
+    ignore_sigpipe();
 
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| "chordis-bridge must run on the main thread".to_string())?;
@@ -374,6 +400,14 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
         runtime.set_initial_ime(initial);
     }
 
+    let trace_ipc = match TraceIpcServer::bind_default() {
+        Ok(server) => Some(server),
+        Err(err) => {
+            log::info(&format!("timing trace IPC disabled: {err}"));
+            None
+        }
+    };
+
     let status_item = if opts.headless {
         None
     } else {
@@ -384,6 +418,7 @@ pub fn run(opts: CliOptions) -> Result<(), String> {
     let state = Rc::new(RefCell::new(AppState {
         runtime,
         transport: None,
+        trace_ipc,
         status_item,
         menu_actions: Vec::new(),
         mtm,
@@ -529,6 +564,10 @@ fn update_status_item(
             };
             menu.addItem(&disabled_item(mtm, &warn));
         }
+    }
+
+    if status.trace_active {
+        menu.addItem(&disabled_item(mtm, "Timing trace: active"));
     }
 
     menu.addItem(&NSMenuItem::separatorItem(mtm));

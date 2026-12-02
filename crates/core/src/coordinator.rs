@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use chordis_bridge_protocol::{
     Ack, Command, ErrCode, ProfileChunk, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
+    TRACE_DEFAULT_LEASE_SEC,
 };
 
 use crate::config::ProfileSelector;
@@ -11,8 +12,36 @@ use crate::ime::ImeSnapshot;
 pub const ACK_TIMEOUT_MS: u64 = 1_500;
 /// Short backoff after `ERR(BUSY)`.
 pub const BUSY_RETRY_MS: u64 = 50;
+/// Refresh interval (ms) for active timing trace leases (lease duration = 60s).
+pub const TRACE_LEASE_RENEW_MS: u64 = 25_000;
 /// Backoff schedule (ms) when initial `QUERY` fails (e.g. BLE CCCD not yet subscribed).
 const PROBE_BACKOFF_MS: &[u64] = &[2_000, 4_000, 8_000, 15_000];
+
+/// Desired timing trace subscription across connected keyboards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceRequest {
+    pub categories: u8,
+    pub anonymize: bool,
+    /// Optional substring filter matched case-insensitively against device name, transport, or numeric id.
+    pub device_filter: Option<String>,
+}
+
+impl TraceRequest {
+    pub fn matches_device(&self, info: &DeviceInfo) -> bool {
+        let Some(filter) = self.device_filter.as_deref() else {
+            return true;
+        };
+        let needle = filter.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        if info.id.0.to_string() == needle {
+            return true;
+        }
+        info.name.to_ascii_lowercase().contains(&needle)
+            || info.transport.to_ascii_lowercase().contains(&needle)
+    }
+}
 
 /// Opaque identifier for a single attached vendor HID interface (USB or BLE).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,6 +152,7 @@ impl SessionStatus {
 pub struct BridgeStatus {
     pub paused: bool,
     pub chord_layer_disabled: bool,
+    pub trace_active: bool,
     pub current_ime: Option<ImeSnapshot>,
     pub sessions: Vec<SessionStatus>,
 }
@@ -182,6 +212,28 @@ impl ProfileFetchState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TraceCtlPayload {
+    enable: bool,
+    anonymize: bool,
+    categories: u8,
+}
+
+impl TraceCtlPayload {
+    fn into_command(self) -> Command {
+        Command::TraceCtl {
+            enable: self.enable,
+            anonymize: self.anonymize,
+            categories: self.categories,
+            lease_sec: if self.enable {
+                TRACE_DEFAULT_LEASE_SEC
+            } else {
+                0
+            },
+        }
+    }
+}
+
 struct Session {
     info: DeviceInfo,
     phase: SessionPhase,
@@ -191,6 +243,12 @@ struct Session {
     pending_sync: Option<SyncPayload>,
     /// Pending explicit or auto-applied `CMD_SET_PROFILE` waiting for the wire.
     pending_profile: Option<u8>,
+    /// Pending `CMD_TRACE_CTL` waiting for the wire.
+    pending_trace: Option<TraceCtlPayload>,
+    /// Whether this session has been enabled for timing trace (and needs disable on stop).
+    trace_enabled: bool,
+    /// Timestamp (`now_ms`) to refresh the firmware timing trace lease.
+    trace_renew_at_ms: Option<u64>,
     /// Background `GET_PROFILE` state (runs after initial `SOURCE` completes).
     profile_fetch: Option<ProfileFetchState>,
     /// Cached profiles reported by this keyboard.
@@ -214,12 +272,19 @@ impl Session {
             in_flight: None,
             pending_sync: None,
             pending_profile: None,
+            pending_trace: None,
+            trace_enabled: false,
+            trace_renew_at_ms: None,
             profile_fetch: None,
             profiles: Vec::new(),
             retry_at_ms: None,
             probe_attempts: 0,
             last_ack: None,
         }
+    }
+
+    fn supports_trace(&self) -> bool {
+        self.last_ack.is_some_and(|a| a.flags2.cap_trace)
     }
 
     fn next_probe_backoff_ms(&self) -> u64 {
@@ -238,7 +303,8 @@ impl Session {
     /// Dispatch the highest-priority pending command when idle:
     /// 1. `SOURCE` (lowest-latency input source sync)
     /// 2. `SET_PROFILE` (user/config profile selection)
-    /// 3. `GET_PROFILE` (background profile metadata/label fetch)
+    /// 3. `TRACE_CTL` (timing trace start/stop/lease refresh)
+    /// 4. `GET_PROFILE` (background profile metadata/label fetch)
     fn flush_next(&mut self, now_ms: u64) -> Option<Action> {
         if self.phase != SessionPhase::Ready
             || self.in_flight.is_some()
@@ -251,6 +317,13 @@ impl Session {
         }
         if let Some(pid) = self.pending_profile.take() {
             return Some(self.send(Command::SetProfile { profile_id: pid }, now_ms));
+        }
+        if let Some(trace) = self.pending_trace.take() {
+            self.trace_enabled = trace.enable;
+            self.trace_renew_at_ms = trace
+                .enable
+                .then(|| now_ms.saturating_add(TRACE_LEASE_RENEW_MS));
+            return Some(self.send(trace.into_command(), now_ms));
         }
         if let Some(cmd) = self
             .profile_fetch
@@ -278,11 +351,22 @@ impl Session {
         self.flush_next(now_ms)
     }
 
+    fn queue_trace_ctl(&mut self, payload: TraceCtlPayload, now_ms: u64) -> Option<Action> {
+        if self.phase != SessionPhase::Ready {
+            return None;
+        }
+        self.pending_trace = Some(payload);
+        self.flush_next(now_ms)
+    }
+
     fn schedule_probe_retry(&mut self, now_ms: u64) {
         self.phase = SessionPhase::Probing;
         self.in_flight = None;
         self.pending_sync = None;
         self.pending_profile = None;
+        self.pending_trace = None;
+        self.trace_enabled = false;
+        self.trace_renew_at_ms = None;
         self.profile_fetch = None;
         let delay = self.next_probe_backoff_ms();
         self.probe_attempts = self.probe_attempts.saturating_add(1);
@@ -370,6 +454,7 @@ pub struct Coordinator {
     paused: bool,
     default_chord_layer_disabled: bool,
     preferred_profile: Option<ProfileSelector>,
+    trace_request: Option<TraceRequest>,
 }
 
 impl Coordinator {
@@ -380,7 +465,58 @@ impl Coordinator {
             paused: false,
             default_chord_layer_disabled: false,
             preferred_profile: None,
+            trace_request: None,
         }
+    }
+
+    pub fn is_trace_active(&self) -> bool {
+        self.trace_request.is_some()
+    }
+
+    /// Enable, update, or disable timing trace across matching `Ready` keyboards that
+    /// advertise `FLAG2_CAP_TRACE`.
+    pub fn set_trace_request(
+        &mut self,
+        request: Option<TraceRequest>,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        self.trace_request = request;
+        if self.paused {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        for session in self.sessions.values_mut() {
+            if session.phase != SessionPhase::Ready {
+                continue;
+            }
+            let want = self
+                .trace_request
+                .as_ref()
+                .filter(|req| session.supports_trace() && req.matches_device(&session.info));
+            if let Some(req) = want {
+                let payload = TraceCtlPayload {
+                    enable: true,
+                    anonymize: req.anonymize,
+                    categories: req.categories,
+                };
+                if let Some(action) = session.queue_trace_ctl(payload, now_ms) {
+                    actions.push(action);
+                }
+            } else if session.trace_enabled
+                || session.pending_trace.is_some_and(|p| p.enable)
+                || session.last_ack.is_some_and(|a| a.flags2.trace_active)
+            {
+                let payload = TraceCtlPayload {
+                    enable: false,
+                    anonymize: false,
+                    categories: 0,
+                };
+                if let Some(action) = session.queue_trace_ctl(payload, now_ms) {
+                    actions.push(action);
+                }
+            }
+        }
+        actions
     }
 
     pub fn is_paused(&self) -> bool {
@@ -530,6 +666,7 @@ impl Coordinator {
         BridgeStatus {
             paused: self.paused,
             chord_layer_disabled: self.is_chord_layer_disabled(),
+            trace_active: self.trace_request.is_some(),
             current_ime: self.current_ime.clone(),
             sessions: self.sessions.values().map(Session::status).collect(),
         }
@@ -616,6 +753,15 @@ impl Coordinator {
                                     suppress_layer: session.suppress_layer,
                                 });
                             }
+                            if let Some(req) = self.trace_request.as_ref() {
+                                if ack.flags2.cap_trace && req.matches_device(&session.info) {
+                                    session.pending_trace = Some(TraceCtlPayload {
+                                        enable: true,
+                                        anonymize: req.anonymize,
+                                        categories: req.categories,
+                                    });
+                                }
+                            }
                             if let Some(action) = session.flush_next(now_ms) {
                                 actions.push(action);
                             }
@@ -688,6 +834,10 @@ impl Coordinator {
                     SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
                 }
             }
+            Response::Trace(_) => {
+                // Unsolicited timing telemetry report: does not complete `in_flight`.
+                return actions;
+            }
             Response::Err(err) => {
                 let Some(session) = self.sessions.get_mut(&id) else {
                     return Vec::new();
@@ -721,6 +871,20 @@ impl Coordinator {
                                     Some(Command::GetProfile { .. }) => {
                                         // Keep profile_fetch cursor intact to retry after backoff.
                                     }
+                                    Some(Command::TraceCtl {
+                                        enable,
+                                        anonymize,
+                                        categories,
+                                        ..
+                                    }) => {
+                                        if session.pending_trace.is_none() {
+                                            session.pending_trace = Some(TraceCtlPayload {
+                                                enable,
+                                                anonymize,
+                                                categories,
+                                            });
+                                        }
+                                    }
                                     _ => {
                                         if let Some(sid) = current_source {
                                             session.pending_sync = Some(SyncPayload {
@@ -739,6 +903,10 @@ impl Coordinator {
                         if matches!(failed_cmd, Some(Command::GetProfile { .. })) {
                             // Abort profile fetch if firmware rejected index/chunk.
                             session.profile_fetch = None;
+                        }
+                        if matches!(failed_cmd, Some(Command::TraceCtl { .. })) {
+                            session.trace_enabled = false;
+                            session.trace_renew_at_ms = None;
                         }
                         if session.phase == SessionPhase::Ready {
                             if let Some(action) = session.flush_next(now_ms) {
@@ -834,6 +1002,27 @@ impl Coordinator {
                     }
                 }
             }
+
+            // Refresh active timing trace leases before the 60s firmware deadline expires.
+            if session.phase == SessionPhase::Ready && session.in_flight.is_none() {
+                if let (Some(renew_at), Some(req)) =
+                    (session.trace_renew_at_ms, self.trace_request.as_ref())
+                {
+                    if now_ms >= renew_at
+                        && session.supports_trace()
+                        && req.matches_device(&session.info)
+                    {
+                        let payload = TraceCtlPayload {
+                            enable: true,
+                            anonymize: req.anonymize,
+                            categories: req.categories,
+                        };
+                        if let Some(action) = session.queue_trace_ctl(payload, now_ms) {
+                            actions.push(action);
+                        }
+                    }
+                }
+            }
         }
         actions
     }
@@ -849,6 +1038,9 @@ impl Coordinator {
         for session in self.sessions.values_mut() {
             session.pending_sync = None;
             session.pending_profile = None;
+            session.pending_trace = None;
+            session.trace_enabled = false;
+            session.trace_renew_at_ms = None;
             session.profile_fetch = None;
             session.retry_at_ms = None;
             match session.phase {
@@ -992,6 +1184,8 @@ mod tests {
             flags2: AckFlags2 {
                 profile_changed: false,
                 profile_is_override,
+                cap_trace: false,
+                trace_active: false,
                 raw: if profile_is_override { 0x02 } else { 0x00 },
             },
         })
@@ -1189,6 +1383,8 @@ mod tests {
             flags2: AckFlags2 {
                 profile_changed: true,
                 profile_is_override: true,
+                cap_trace: false,
+                trace_active: false,
                 raw: 0x03,
             },
         };
@@ -1322,5 +1518,97 @@ mod tests {
         coord.on_send_failed(DeviceId(2), 310);
         let a5 = coord.on_response(DeviceId(2), evt(0, Sender::Ble(0), false, true, false), 320);
         assert_eq!(a5, vec![Action::send(DeviceId(2), Command::Query)]);
+    }
+
+    #[test]
+    fn trace_request_enables_renews_and_stops_cleanly() {
+        use chordis_bridge_protocol::{
+            AckFlags2, TraceEvent, FLAG2_CAP_TRACE, FLAG2_TRACE_ACTIVE, TRACE_CAT_COMBO,
+            TRACE_KIND_COMBO_COMMIT, TRACE_MS_NA,
+        };
+
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "LiNEA40", "BLE"), 0);
+        let mut cap_ack = match ack(1, Sender::Ble(0)) {
+            Response::Ack(a) => a,
+            _ => unreachable!(),
+        };
+        cap_ack.flags2 = AckFlags2::from_byte(FLAG2_CAP_TRACE);
+        let _ = coord.on_response(DeviceId(1), Response::Ack(cap_ack), 10);
+        let _ = coord.on_response(DeviceId(1), Response::Ack(cap_ack), 20);
+
+        // Enable trace
+        let enable_actions = coord.set_trace_request(
+            Some(TraceRequest {
+                categories: TRACE_CAT_COMBO,
+                anonymize: false,
+                device_filter: Some("linea".to_string()),
+            }),
+            100,
+        );
+        assert_eq!(
+            enable_actions,
+            vec![Action::send(
+                DeviceId(1),
+                Command::TraceCtl {
+                    enable: true,
+                    anonymize: false,
+                    categories: TRACE_CAT_COMBO,
+                    lease_sec: TRACE_DEFAULT_LEASE_SEC,
+                }
+            )]
+        );
+
+        // Unsolicited RSP_TRACE arriving while TraceCtl is in-flight must not disturb in_flight
+        let trace_ev = TraceEvent {
+            version: VERSION,
+            seq: 0,
+            kind: TRACE_KIND_COMBO_COMMIT,
+            outcome_raw: 1,
+            layer: 2,
+            val1_ms: 25,
+            val2_ms: TRACE_MS_NA,
+            limit_ms: 80,
+            pos1: 10,
+            pos2: 11,
+            kana1: 27,
+            kana2: 37,
+            result_kana: 144,
+            aux: 0,
+        };
+        assert!(coord
+            .on_response(DeviceId(1), Response::Trace(trace_ev), 105)
+            .is_empty());
+
+        // ACK completes TraceCtl
+        cap_ack.flags2 = AckFlags2::from_byte(FLAG2_CAP_TRACE | FLAG2_TRACE_ACTIVE);
+        assert!(coord
+            .on_response(DeviceId(1), Response::Ack(cap_ack), 110)
+            .is_empty());
+
+        // Lease refreshes after TRACE_LEASE_RENEW_MS
+        assert!(coord.tick(100 + TRACE_LEASE_RENEW_MS - 1).is_empty());
+        let renew = coord.tick(100 + TRACE_LEASE_RENEW_MS);
+        assert_eq!(renew.len(), 1);
+        assert!(matches!(
+            renew[0].command,
+            Command::TraceCtl { enable: true, .. }
+        ));
+        let _ = coord.on_response(DeviceId(1), Response::Ack(cap_ack), 100 + TRACE_LEASE_RENEW_MS + 5);
+
+        // Disable sends TraceCtl(enable=false)
+        let stop = coord.set_trace_request(None, 30_000);
+        assert_eq!(
+            stop,
+            vec![Action::send(
+                DeviceId(1),
+                Command::TraceCtl {
+                    enable: false,
+                    anonymize: false,
+                    categories: 0,
+                    lease_sec: 0,
+                }
+            )]
+        );
     }
 }

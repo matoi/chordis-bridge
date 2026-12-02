@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use chordis_bridge_core::{
-    generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, DeviceId, ImeSnapshot,
-    InputSourceConfig, InputSourceSlot, OsInputSourceContext,
+    generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, DeviceId, DeviceInfo,
+    ImeSnapshot, InputSourceConfig, InputSourceSlot, OsInputSourceContext, TraceRequest,
 };
-use chordis_bridge_protocol::{decode_response, Response, PROFILE_ID_NONE, SOURCE_ID_UNMAPPED};
+use chordis_bridge_protocol::{
+    decode_response, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
+};
 
 use crate::ime::ImeTrigger;
 use crate::log;
@@ -296,7 +298,26 @@ impl BridgeRuntime {
         self.dispatch(actions, transport);
     }
 
-    pub fn handle_hid(&mut self, event: HidEvent, transport: &dyn HidTransport) {
+    #[cfg(test)]
+    pub fn is_trace_active(&self) -> bool {
+        self.coordinator.is_trace_active()
+    }
+
+    pub fn set_trace_request(
+        &mut self,
+        request: Option<TraceRequest>,
+        transport: &dyn HidTransport,
+    ) {
+        let now = self.now_ms();
+        let actions = self.coordinator.set_trace_request(request, now);
+        self.dispatch(actions, transport);
+    }
+
+    pub fn handle_hid(
+        &mut self,
+        event: HidEvent,
+        transport: &dyn HidTransport,
+    ) -> Option<(DeviceInfo, [u8; REPORT_SIZE])> {
         let now = self.now_ms();
         match event {
             HidEvent::Attached(info) => {
@@ -306,13 +327,34 @@ impl BridgeRuntime {
                 ));
                 let actions = self.coordinator.on_device_attached(info, now);
                 self.dispatch(actions, transport);
+                None
             }
             HidEvent::Detached(device_id) => {
                 log::info(&format!("detached device id={}", device_id.0));
                 self.coordinator.on_device_detached(device_id);
+                None
             }
             HidEvent::Report { device_id, data } => match decode_response(&data) {
                 Ok(rsp) => {
+                    if let Response::Trace(ev) = rsp {
+                        let info = self
+                            .coordinator
+                            .status()
+                            .sessions
+                            .into_iter()
+                            .find(|s| s.info.id == device_id)
+                            .map(|s| s.info)
+                            .unwrap_or_else(|| DeviceInfo {
+                                id: device_id,
+                                name: format!("Chordis HID #{}", device_id.0),
+                                transport: "HID".to_string(),
+                                vendor_id: 0,
+                                product_id: 0,
+                            });
+                        let actions = self.coordinator.on_response(device_id, rsp, now);
+                        self.dispatch(actions, transport);
+                        return Some((info, ev.encode()));
+                    }
                     self.log(&format!("rx dev={} {:?}", device_id.0, rsp));
                     if let Response::Evt(evt) = rsp {
                         if evt.flags.layer_mode_changed {
@@ -335,12 +377,14 @@ impl BridgeRuntime {
                     }
                     let actions = self.coordinator.on_response(device_id, rsp, now);
                     self.dispatch(actions, transport);
+                    None
                 }
                 Err(err) => {
                     self.log(&format!(
                         "rx dev={} invalid report ({err}): {:02X?}",
                         device_id.0, data
                     ));
+                    None
                 }
             },
         }
