@@ -55,44 +55,7 @@ brew install matoi/tap/chordis-bridge
 
 This builds `chordis-bridge` from source locally (no Gatekeeper warning, no TCC permissions needed) and packages `ChordisBridge.app` alongside the `chordis-bridge` CLI.
 
-Place `ChordisBridge.app` in `~/Applications` (or `/Applications`) using one of the following methods, then launch it:
-
-- **Finder Alias** (Spotlight & app icon support without duplicating files; fails loudly once `brew upgrade` removes the old keg instead of silently running a stale copy — recreate after `brew upgrade`):
-  ```bash
-  mkdir -p ~/Applications
-  rm -rf ~/Applications/ChordisBridge.app
-  osascript -e "tell application \"Finder\" to make alias file to posix file \"$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app\" at posix file \"$HOME/Applications\" with properties {name:\"ChordisBridge.app\"}"
-  ```
-- **Copy** (best Spotlight & app icon integration; re-copy after `brew upgrade`, otherwise the stale copy keeps running unnoticed):
-  ```bash
-  mkdir -p ~/Applications
-  rm -rf ~/Applications/ChordisBridge.app
-  cp -R "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/
-  ```
-- **Symlink** (automatically follows `brew upgrade`, though Spotlight and app icon display may not work properly):
-  ```bash
-  mkdir -p ~/Applications
-  ln -sfn "$(brew --prefix)/opt/chordis-bridge/ChordisBridge.app" ~/Applications/ChordisBridge.app
-  ```
-
-```bash
-open ~/Applications/ChordisBridge.app
-```
-
-Enable **Launch at Login** from the menu bar icon (registers `ChordisBridge.app` as a native macOS Login Item via `SMAppService.mainApp`, without `brew services` or a `LaunchAgents` daemon plist).
-
-Useful commands:
-
-```bash
-# Tail logs (written automatically when launched as ChordisBridge.app)
-tail -f ~/Library/Logs/chordis-bridge.log
-
-# Upgrade (re-copy or recreate the Finder Alias if used, then relaunch the app)
-brew upgrade chordis-bridge
-```
-
-> **Migrating from legacy `brew services`**: Run `brew services stop chordis-bridge && rm -f ~/Library/LaunchAgents/sh.brew.chordis-bridge.plist` once before switching to `ChordisBridge.app` and Login Items.
-> **Migrating from `scripts/install-launchagent.sh`**: Run `./scripts/uninstall-launchagent.sh --remove-bin` first.
+See [matoi/homebrew-tap](https://github.com/matoi/homebrew-tap#chordis-bridge) (or run `brew info matoi/tap/chordis-bridge`) for placing `ChordisBridge.app` in `~/Applications`, enabling **Launch at Login**, logs, and upgrades.
 
 ## Build & Run from Source (macOS)
 
