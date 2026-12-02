@@ -14,7 +14,7 @@ Monitors host OS keyboard input sources (read-only, no Accessibility or Input Mo
 ```text
 chordis-bridge/
 ├── crates/
-│   ├── protocol/      8-byte binary protocol v3 encode/decode & constants (zero dependencies)
+│   ├── protocol/      20-byte binary protocol v4 encode/decode & constants (zero dependencies)
 │   └── core/          Multi-keyboard session coordinator, coalescing, multi-source slot mapping & TOML config
 ├── app/
 │   └── src/
@@ -30,6 +30,8 @@ chordis-bridge/
 ## Protocol v4 Overview
 
 `chordis-bridge` uses a minimal bidirectional 20-byte fixed protocol (`VERSION = 0x04`). Legacy v1–v3 firmware is intentionally rejected with `VersionMismatch` (`C!`).
+
+Version compatibility: `chordis-bridge v0.4.x` pairs with `zmk-chord-input-system v0.4.x` (minor versions `0.X` align with Host Sync protocol `vX`, while patch releases evolve independently in each repository).
 
 - **Host → Keyboard**:
   - `CMD_QUERY (0x01)`: read-only handshake
