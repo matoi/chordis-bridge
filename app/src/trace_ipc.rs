@@ -17,7 +17,7 @@ use chordis_bridge_core::{
     TraceRequest,
 };
 use chordis_bridge_protocol::{
-    decode_response, Command, Response, TraceEvent, REPORT_SIZE, TRACE_CAT_ALL,
+    decode_response, Command, DecodeError, Response, TraceEvent, REPORT_SIZE, TRACE_CAT_ALL,
     TRACE_DEFAULT_LEASE_SEC,
 };
 
@@ -625,6 +625,7 @@ fn run_trace_standalone_macos(
         probed: bool,
         cap_trace: bool,
         traced: bool,
+        warned_truncated: bool,
         next_renew_ms: u64,
     }
 
@@ -670,6 +671,7 @@ fn run_trace_standalone_macos(
                         probed: false,
                         cap_trace: false,
                         traced: false,
+                        warned_truncated: false,
                         next_renew_ms: 0,
                     },
                 );
@@ -679,8 +681,21 @@ fn run_trace_standalone_macos(
                 st.devices.remove(&id);
             }
             HidEvent::Report { device_id, data } => {
-                let Ok(rsp) = decode_response(&data) else {
-                    return;
+                let rsp = match decode_response(&data) {
+                    Ok(rsp) => rsp,
+                    Err(DecodeError::TruncatedReport { received, expected }) => {
+                        if let Some(dev) = st.devices.get_mut(&device_id) {
+                            if !dev.warned_truncated {
+                                dev.warned_truncated = true;
+                                eprintln!(
+                                    "Warning: {} [{}] returned a truncated {received}B v4 report (expected {expected}B). Forget and re-pair Bluetooth to refresh macOS's HID Report Map cache.",
+                                    dev.info.name, dev.info.transport
+                                );
+                            }
+                        }
+                        return;
+                    }
+                    Err(_) => return,
                 };
                 match rsp {
                     Response::Ack(ack) => {

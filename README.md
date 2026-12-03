@@ -155,7 +155,7 @@ Run `scripts/install-launchagent.sh` to build the release binary, install it to 
 | `R<badge>` | Keyboard(s) ready, default layout mode (`SUPPRESS_LAYER`), active source badge (e.g. `RA`, `Rあ`) |
 | `C·` | No Chordis host-sync keyboards connected |
 | `C⏸` | Paused (`BYE` sent; keyboard operates in manual mode) |
-| `C!` | Protocol version mismatch on a connected keyboard (including v1 firmware) |
+| `C!` | Protocol version mismatch (e.g. legacy v1–v3 firmware) or stale BLE HID Report Map cache (8B/20B; forget & re-pair Bluetooth) |
 
 ## Configuration (`~/.config/chordis-bridge/config.toml`)
 
@@ -201,4 +201,4 @@ Optionally, `match_ids = [...]` can be added to any slot if you want multiple ma
 ## Firmware Setup Notes
 
 - **Chordis keyboards (`CONFIG_ZMK_BEHAVIOR_CHORDIS=y`)**: Enable the `chordis-host-sync-hid` snippet (protocol v4) on the central build and map numeric source IDs (`0..=254`) and profiles (`zmk,chord-input-profile`) as needed.
-- **BLE GATT cache on macOS**: For already-paired BLE keyboards, toggle Bluetooth OFF/ON (or re-pair once) after flashing so macOS discovers the second HIDS (`0xFF9C`).
+- **BLE GATT / Report Map cache on macOS**: For already-paired BLE keyboards, macOS caches the BLE GATT database and HID Report Map persistently. After enabling `chordis-host-sync-hid` for the first time — or upgrading from legacy 8-byte v1–v3 firmware to 20-byte v4 firmware — **Forget This Device** in **System Settings → Bluetooth**, clear the bond on the keyboard (`&bt BT_CLR`), and re-pair (toggling Bluetooth OFF/ON alone may leave the old 8-byte Report Map cached, which `chordis-bridge` detects and reports as `C!` / `stale BLE HID cache`).

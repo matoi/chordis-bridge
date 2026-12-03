@@ -535,6 +535,9 @@ pub enum Response {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecodeError {
     InvalidLength(usize),
+    /// Valid v4 `"CS"` header, but truncated to fewer than `REPORT_SIZE` bytes
+    /// (typically caused by a stale OS BLE HID Report Map cache from older 8-byte firmware).
+    TruncatedReport { received: usize, expected: usize },
     BadMagic([u8; 2]),
     UnsupportedVersion(u8),
     UnknownResponseType(u8),
@@ -544,6 +547,9 @@ impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidLength(len) => write!(f, "invalid report length: {len}"),
+            Self::TruncatedReport { received, expected } => {
+                write!(f, "truncated v{VERSION} report: {received}B (expected {expected}B)")
+            }
             Self::BadMagic(m) => write!(f, "bad magic: {:02X} {:02X}", m[0], m[1]),
             Self::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
             Self::UnknownResponseType(t) => write!(f, "unknown response type: 0x{t:02X}"),
@@ -557,14 +563,25 @@ impl std::error::Error for DecodeError {}
 ///
 /// Accepts either an exact 20-byte report or a 21-byte report prefixed with Report ID `0x00`
 /// (some OS HID stacks include a leading zero Report ID byte). Also accepts legacy 8-byte
-/// `ERR(BadHeaderOrVersion)` frames so older v1–v3 firmware is reported as `VersionMismatch`.
+/// `ERR(BadHeaderOrVersion)` frames so older v1–v3 firmware is reported as `VersionMismatch`,
+/// and distinguishes truncated v4 frames (e.g. 8-byte stale BLE HID Report Map cache) as
+/// `DecodeError::TruncatedReport`.
 pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
     let payload: &[u8] = match raw.len() {
         REPORT_SIZE => raw,
         len if len == REPORT_SIZE + 1 && raw[0] == 0x00 => &raw[1..],
-        // Legacy v1-v3 8-byte (or 9-byte with report id 0) ERR detection:
+        // Legacy v1-v3 8-byte (or 9-byte with report id 0) ERR detection and
+        // truncated v4 reports from stale OS HID descriptor caches:
         8 => raw,
         9 if raw[0] == 0x00 => &raw[1..],
+        len if (4..REPORT_SIZE).contains(&len) && raw[0] == MAGIC[0] && raw[1] == MAGIC[1] => raw,
+        len if (5..=REPORT_SIZE).contains(&len)
+            && raw[0] == 0x00
+            && raw[1] == MAGIC[0]
+            && raw[2] == MAGIC[1] =>
+        {
+            &raw[1..]
+        }
         len => return Err(DecodeError::InvalidLength(len)),
     };
 
@@ -575,7 +592,7 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
     let version = payload[2];
     let rsp_type = payload[3];
 
-    if rsp_type == RSP_ERR {
+    if rsp_type == RSP_ERR && payload.len() >= 7 {
         return Ok(Response::Err(ErrResponse {
             version,
             source_id: payload[4],
@@ -588,7 +605,10 @@ pub fn decode_response(raw: &[u8]) -> Result<Response, DecodeError> {
         return Err(DecodeError::UnsupportedVersion(version));
     }
     if payload.len() != REPORT_SIZE {
-        return Err(DecodeError::InvalidLength(raw.len()));
+        return Err(DecodeError::TruncatedReport {
+            received: payload.len(),
+            expected: REPORT_SIZE,
+        });
     }
 
     match rsp_type {
@@ -775,6 +795,45 @@ mod tests {
         let mut v3_ack = [0u8; REPORT_SIZE];
         v3_ack[0..4].copy_from_slice(&[0x43, 0x53, 0x03, 0x01]);
         assert_eq!(decode_response(&v3_ack), Err(DecodeError::UnsupportedVersion(3)));
+    }
+
+    #[test]
+    fn decode_detects_truncated_v4_reports_from_stale_ble_hid_cache() {
+        // Real macOS BLE HID capture when Report Map is still cached at 8 bytes from v1-v3:
+        let truncated_8b = [0x43, 0x53, 0x04, 0x01, 0x00, 0x11, 0x10, 0x00];
+        assert_eq!(
+            decode_response(&truncated_8b),
+            Err(DecodeError::TruncatedReport {
+                received: 8,
+                expected: REPORT_SIZE,
+            })
+        );
+
+        // Same with leading Report ID 0x00 (9 bytes total):
+        let truncated_9b = [0x00, 0x43, 0x53, 0x04, 0x01, 0x00, 0x11, 0x10, 0x00];
+        assert_eq!(
+            decode_response(&truncated_9b),
+            Err(DecodeError::TruncatedReport {
+                received: 8,
+                expected: REPORT_SIZE,
+            })
+        );
+
+        // Arbitrary truncated v4 length (e.g. 6 bytes):
+        let truncated_6b = [0x43, 0x53, 0x04, 0x02, 0x00, 0x11];
+        assert_eq!(
+            decode_response(&truncated_6b),
+            Err(DecodeError::TruncatedReport {
+                received: 6,
+                expected: REPORT_SIZE,
+            })
+        );
+
+        // Non-magic 8-byte garbage still reports BadMagic, not TruncatedReport:
+        assert_eq!(
+            decode_response(&[0u8; 8]),
+            Err(DecodeError::BadMagic([0, 0]))
+        );
     }
 
     #[test]

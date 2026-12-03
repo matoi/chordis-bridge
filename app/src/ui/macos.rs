@@ -492,10 +492,12 @@ fn update_status_item(
     localized_names: &BTreeMap<String, String>,
     menu_actions: &mut Vec<MenuCommand>,
 ) {
-    let any_mismatch = status
-        .sessions
-        .iter()
-        .any(|s| matches!(s.phase, SessionPhase::VersionMismatch { .. }));
+    let any_error = status.sessions.iter().any(|s| {
+        matches!(
+            s.phase,
+            SessionPhase::VersionMismatch { .. } | SessionPhase::ReportSizeMismatch { .. }
+        )
+    });
     let any_unregistered = status
         .sessions
         .iter()
@@ -513,7 +515,7 @@ fn update_status_item(
         .unwrap_or("?");
     let title = if status.paused {
         "C⏸".to_string()
-    } else if any_mismatch {
+    } else if any_error {
         "C!".to_string()
     } else if ready_count == 0 {
         "C·".to_string()
@@ -912,6 +914,17 @@ fn format_session_line(session: &SessionStatus) -> String {
         SessionPhase::VersionMismatch { firmware_version } => {
             format!("  ⚠ {base} — protocol version mismatch (fw v{firmware_version})")
         }
+        SessionPhase::ReportSizeMismatch { received, expected } => {
+            let size_info = match received {
+                Some(n) => format!("{n}B/{expected}B"),
+                None => format!("expected {expected}B"),
+            };
+            if session.info.transport.eq_ignore_ascii_case("BLE") {
+                format!("  ⚠ {base} — stale BLE HID cache ({size_info}; re-pair Bluetooth)")
+            } else {
+                format!("  ⚠ {base} — HID report size mismatch ({size_info}; reconnect)")
+            }
+        }
     }
 }
 
@@ -1080,5 +1093,49 @@ mod tests {
         );
         assert!(!session_has_unregistered_source(&no_layers));
         assert!(format_session_line(&no_layers).contains("no layers"));
+
+        let stale_ble = SessionStatus {
+            info: DeviceInfo {
+                id: DeviceId(6),
+                name: "LiNEA40".to_string(),
+                transport: "BLE".to_string(),
+                vendor_id: 0x1D50,
+                product_id: 0x615E,
+            },
+            phase: SessionPhase::ReportSizeMismatch {
+                received: Some(8),
+                expected: 20,
+            },
+            last_ack: None,
+            suppress_layer: false,
+            profiles: Vec::new(),
+            fetching_profiles: false,
+        };
+        assert_eq!(
+            format_session_line(&stale_ble),
+            "  ⚠ LiNEA40 [BLE] — stale BLE HID cache (8B/20B; re-pair Bluetooth)"
+        );
+
+        let mismatch_usb = SessionStatus {
+            info: DeviceInfo {
+                id: DeviceId(7),
+                name: "LiNEA40".to_string(),
+                transport: "USB".to_string(),
+                vendor_id: 0x1D50,
+                product_id: 0x615E,
+            },
+            phase: SessionPhase::ReportSizeMismatch {
+                received: None,
+                expected: 20,
+            },
+            last_ack: None,
+            suppress_layer: false,
+            profiles: Vec::new(),
+            fetching_profiles: false,
+        };
+        assert_eq!(
+            format_session_line(&mismatch_usb),
+            "  ⚠ LiNEA40 [USB] — HID report size mismatch (expected 20B; reconnect)"
+        );
     }
 }

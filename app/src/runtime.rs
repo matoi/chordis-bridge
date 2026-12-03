@@ -5,15 +5,23 @@ use std::time::Instant;
 
 use chordis_bridge_core::{
     generate_slots_from_os, Action, BridgeStatus, Config, Coordinator, DeviceId, DeviceInfo,
-    ImeSnapshot, InputSourceConfig, InputSourceSlot, OsInputSourceContext, TraceRequest,
+    ImeSnapshot, InputSourceConfig, InputSourceSlot, OsInputSourceContext, SessionPhase,
+    TraceRequest,
 };
 use chordis_bridge_protocol::{
-    decode_response, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
+    decode_response, DecodeError, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
+    VERSION,
 };
 
 use crate::ime::ImeTrigger;
 use crate::log;
 use crate::transport::{HidEvent, HidTransport};
+
+#[derive(Default)]
+struct SessionLogState {
+    logged_tx_error: bool,
+    logged_decode_error: bool,
+}
 
 /// Main-thread bridge controller connecting OS input source observation, `Coordinator`,
 /// and the OS HID transport.
@@ -24,6 +32,7 @@ pub struct BridgeRuntime {
     os_context: OsInputSourceContext,
     auto_slots: Vec<InputSourceSlot>,
     coordinator: Coordinator,
+    session_logs: BTreeMap<DeviceId, SessionLogState>,
 }
 
 impl BridgeRuntime {
@@ -57,6 +66,7 @@ impl BridgeRuntime {
             os_context,
             auto_slots,
             coordinator,
+            session_logs: BTreeMap::new(),
         }
     }
 
@@ -325,32 +335,27 @@ impl BridgeRuntime {
                     "attached {} [{}] (id={}, VID={:04X} PID={:04X})",
                     info.name, info.transport, info.id.0, info.vendor_id, info.product_id
                 ));
+                self.session_logs.insert(info.id, SessionLogState::default());
                 let actions = self.coordinator.on_device_attached(info, now);
                 self.dispatch(actions, transport);
                 None
             }
             HidEvent::Detached(device_id) => {
                 log::info(&format!("detached device id={}", device_id.0));
+                self.session_logs.remove(&device_id);
                 self.coordinator.on_device_detached(device_id);
                 None
             }
             HidEvent::Report { device_id, data } => match decode_response(&data) {
                 Ok(rsp) => {
                     if let Response::Trace(ev) = rsp {
-                        let info = self
-                            .coordinator
-                            .status()
-                            .sessions
-                            .into_iter()
-                            .find(|s| s.info.id == device_id)
-                            .map(|s| s.info)
-                            .unwrap_or_else(|| DeviceInfo {
-                                id: device_id,
-                                name: format!("Chordis HID #{}", device_id.0),
-                                transport: "HID".to_string(),
-                                vendor_id: 0,
-                                product_id: 0,
-                            });
+                        let info = self.session_info(device_id).unwrap_or_else(|| DeviceInfo {
+                            id: device_id,
+                            name: format!("Chordis HID #{}", device_id.0),
+                            transport: "HID".to_string(),
+                            vendor_id: 0,
+                            product_id: 0,
+                        });
                         let actions = self.coordinator.on_response(device_id, rsp, now);
                         self.dispatch(actions, transport);
                         return Some((info, ev.encode()));
@@ -375,8 +380,41 @@ impl BridgeRuntime {
                             ));
                         }
                     }
+                    let prev_phase = self.session_phase(device_id);
                     let actions = self.coordinator.on_response(device_id, rsp, now);
+                    let new_phase = self.session_phase(device_id);
+                    if new_phase != prev_phase {
+                        self.log_phase_transition(device_id, new_phase);
+                    }
                     self.dispatch(actions, transport);
+                    None
+                }
+                Err(DecodeError::TruncatedReport { received, expected }) => {
+                    if self
+                        .coordinator
+                        .on_truncated_report(device_id, received, expected)
+                    {
+                        let label = self.format_device_label(device_id);
+                        let is_ble = self
+                            .session_info(device_id)
+                            .is_some_and(|i| i.transport.eq_ignore_ascii_case("BLE"));
+                        if is_ble {
+                            log::info(&format!(
+                                "dev={} {label}: received truncated {received}B v{VERSION} report (expected {expected}B) — BLE HID Report Map cache is stale; forget and re-pair this keyboard in Bluetooth settings",
+                                device_id.0
+                            ));
+                        } else {
+                            log::info(&format!(
+                                "dev={} {label}: received truncated {received}B v{VERSION} report (expected {expected}B); reconnect device",
+                                device_id.0
+                            ));
+                        }
+                    } else {
+                        self.log(&format!(
+                            "rx dev={} truncated report ({received}B/{expected}B): {:02X?}",
+                            device_id.0, data
+                        ));
+                    }
                     None
                 }
                 Err(err) => {
@@ -384,6 +422,14 @@ impl BridgeRuntime {
                         "rx dev={} invalid report ({err}): {:02X?}",
                         device_id.0, data
                     ));
+                    let entry = self.session_logs.entry(device_id).or_default();
+                    if !entry.logged_decode_error {
+                        entry.logged_decode_error = true;
+                        log::info(&format!(
+                            "dev={} rx invalid report ({err}) (further decode errors suppressed until ready)",
+                            device_id.0
+                        ));
+                    }
                     None
                 }
             },
@@ -416,6 +462,82 @@ impl BridgeRuntime {
         }
     }
 
+    fn session_info(&self, device_id: DeviceId) -> Option<DeviceInfo> {
+        self.coordinator
+            .status()
+            .sessions
+            .into_iter()
+            .find(|s| s.info.id == device_id)
+            .map(|s| s.info)
+    }
+
+    fn session_phase(&self, device_id: DeviceId) -> Option<SessionPhase> {
+        self.coordinator
+            .status()
+            .sessions
+            .into_iter()
+            .find(|s| s.info.id == device_id)
+            .map(|s| s.phase)
+    }
+
+    fn format_device_label(&self, device_id: DeviceId) -> String {
+        match self.session_info(device_id) {
+            Some(info) => format!("{} [{}]", info.name, info.transport),
+            None => format!("Chordis HID #{}", device_id.0),
+        }
+    }
+
+    fn log_phase_transition(&mut self, device_id: DeviceId, new_phase: Option<SessionPhase>) {
+        match new_phase {
+            Some(SessionPhase::Ready) => {
+                if let Some(entry) = self.session_logs.get_mut(&device_id) {
+                    entry.logged_tx_error = false;
+                    entry.logged_decode_error = false;
+                }
+                let status = self.coordinator.status();
+                if let Some(s) = status.sessions.iter().find(|s| s.info.id == device_id) {
+                    let sender = s
+                        .last_ack
+                        .map(|a| a.sender.to_string())
+                        .unwrap_or_else(|| "unknown".to_string());
+                    log::info(&format!(
+                        "ready {} [{}] (id={}, {sender})",
+                        s.info.name, s.info.transport, device_id.0
+                    ));
+                }
+            }
+            Some(SessionPhase::VersionMismatch { firmware_version }) => {
+                let label = self.format_device_label(device_id);
+                log::info(&format!(
+                    "dev={} {label}: protocol version mismatch (firmware v{firmware_version}, expected v{VERSION}); halted",
+                    device_id.0
+                ));
+            }
+            Some(SessionPhase::ReportSizeMismatch { received, expected }) => {
+                let label = self.format_device_label(device_id);
+                let is_ble = self
+                    .session_info(device_id)
+                    .is_some_and(|i| i.transport.eq_ignore_ascii_case("BLE"));
+                let detail = match received {
+                    Some(n) => format!("received {n}B, expected {expected}B"),
+                    None => format!("firmware v{VERSION} rejected report length (expected {expected}B)"),
+                };
+                if is_ble {
+                    log::info(&format!(
+                        "dev={} {label}: {detail} — BLE HID Report Map cache is stale; forget and re-pair this keyboard in Bluetooth settings",
+                        device_id.0
+                    ));
+                } else {
+                    log::info(&format!(
+                        "dev={} {label}: {detail}; reconnect device",
+                        device_id.0
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn dispatch(&mut self, actions: Vec<Action>, transport: &dyn HidTransport) {
         let now = self.now_ms();
         for action in actions {
@@ -425,6 +547,14 @@ impl BridgeRuntime {
                     "tx failed dev={} {:?}: {err}",
                     action.device_id.0, action.command
                 ));
+                let entry = self.session_logs.entry(action.device_id).or_default();
+                if !entry.logged_tx_error {
+                    entry.logged_tx_error = true;
+                    log::info(&format!(
+                        "dev={} tx failed ({:?}): {err} (further tx errors suppressed until ready)",
+                        action.device_id.0, action.command
+                    ));
+                }
                 self.coordinator.on_send_failed(action.device_id, now);
             }
         }
@@ -536,5 +666,80 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&backup);
+    }
+
+    #[test]
+    fn truncated_v4_report_sets_report_size_mismatch_and_suppresses_repeat_errors() {
+        use std::cell::Cell;
+
+        struct CountingTransport {
+            sends: Cell<usize>,
+            fail: Cell<bool>,
+        }
+
+        impl HidTransport for CountingTransport {
+            fn send_report(
+                &self,
+                _device_id: DeviceId,
+                _report: &[u8; REPORT_SIZE],
+            ) -> Result<(), String> {
+                self.sends.set(self.sends.get() + 1);
+                if self.fail.get() {
+                    Err("simulated write failure".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let transport = CountingTransport {
+            sends: Cell::new(0),
+            fail: Cell::new(true),
+        };
+        let mut runtime = BridgeRuntime::new(None, None, sample_os_ctx());
+        let dev_id = DeviceId(6);
+        let info = DeviceInfo {
+            id: dev_id,
+            name: "LiNEA40".to_string(),
+            transport: "BLE".to_string(),
+            vendor_id: 0x1D50,
+            product_id: 0x615E,
+        };
+
+        // Initial attach fails to send -> logged_tx_error becomes true (suppresses repeats).
+        let _ = runtime.handle_hid(HidEvent::Attached(info), &transport);
+        assert_eq!(transport.sends.get(), 1);
+        assert!(runtime.session_logs[&dev_id].logged_tx_error);
+
+        // Invalid garbage report sets logged_decode_error once.
+        let _ = runtime.handle_hid(
+            HidEvent::Report {
+                device_id: dev_id,
+                data: vec![0x00; 8],
+            },
+            &transport,
+        );
+        assert!(runtime.session_logs[&dev_id].logged_decode_error);
+
+        // Truncated 8-byte v4 ACK transitions session to ReportSizeMismatch and halts retries.
+        transport.fail.set(false);
+        let _ = runtime.handle_hid(
+            HidEvent::Report {
+                device_id: dev_id,
+                data: vec![0x43, 0x53, 0x04, 0x01, 0x00, 0x11, 0x10, 0x00],
+            },
+            &transport,
+        );
+        assert_eq!(
+            runtime.status().sessions[0].phase,
+            SessionPhase::ReportSizeMismatch {
+                received: Some(8),
+                expected: REPORT_SIZE,
+            }
+        );
+
+        // Detach cleans up per-session log suppression state.
+        let _ = runtime.handle_hid(HidEvent::Detached(dev_id), &transport);
+        assert!(!runtime.session_logs.contains_key(&dev_id));
     }
 }

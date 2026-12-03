@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use chordis_bridge_protocol::{
     Ack, Command, ErrCode, ProfileChunk, Response, PROFILE_ID_NONE, REPORT_SIZE, SOURCE_ID_UNMAPPED,
-    TRACE_DEFAULT_LEASE_SEC,
+    TRACE_DEFAULT_LEASE_SEC, VERSION,
 };
 
 use crate::config::ProfileSelector;
@@ -117,6 +117,12 @@ pub enum SessionPhase {
     Ready,
     /// Firmware reported `ERR(BadHeaderOrVersion)`; halted to prevent infinite retries.
     VersionMismatch { firmware_version: u8 },
+    /// OS HID stack truncated a v4 report (e.g. stale macOS BLE GATT Report Map cache from
+    /// older 8-byte firmware); halted to prevent infinite retries until re-paired / re-attached.
+    ReportSizeMismatch {
+        received: Option<usize>,
+        expected: usize,
+    },
     /// Bridge is paused (`BYE` sent).
     Paused,
 }
@@ -697,12 +703,49 @@ impl Coordinator {
         };
         if matches!(
             session.phase,
-            SessionPhase::VersionMismatch { .. } | SessionPhase::Paused
+            SessionPhase::VersionMismatch { .. }
+                | SessionPhase::ReportSizeMismatch { .. }
+                | SessionPhase::Paused
         ) {
             session.in_flight = None;
             return;
         }
         session.schedule_probe_retry(now_ms);
+    }
+
+    /// Record a truncated v4 report from `id` (e.g. macOS BLE HID Report Map cached at
+    /// 8 bytes from older firmware). Halts retries so the bridge does not loop `QUERY`
+    /// forever. Returns `true` only on the first transition into `ReportSizeMismatch`.
+    pub fn on_truncated_report(
+        &mut self,
+        id: DeviceId,
+        received: usize,
+        expected: usize,
+    ) -> bool {
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        if matches!(
+            session.phase,
+            SessionPhase::VersionMismatch { .. }
+                | SessionPhase::ReportSizeMismatch { .. }
+                | SessionPhase::Paused
+        ) {
+            return false;
+        }
+        session.phase = SessionPhase::ReportSizeMismatch {
+            received: Some(received),
+            expected,
+        };
+        session.in_flight = None;
+        session.pending_sync = None;
+        session.pending_profile = None;
+        session.pending_trace = None;
+        session.trace_enabled = false;
+        session.trace_renew_at_ms = None;
+        session.profile_fetch = None;
+        session.retry_at_ms = None;
+        true
     }
 
     /// Process a decoded Input Report (`ACK`, `EVT`, `PROFILE`, or `ERR`) from one keyboard interface.
@@ -772,7 +815,9 @@ impl Coordinator {
                             actions.push(action);
                         }
                     }
-                    SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                    SessionPhase::VersionMismatch { .. }
+                    | SessionPhase::ReportSizeMismatch { .. }
+                    | SessionPhase::Paused => {}
                 }
             }
             Response::Profile(chunk) => {
@@ -799,7 +844,9 @@ impl Coordinator {
                 };
                 if matches!(
                     session.phase,
-                    SessionPhase::VersionMismatch { .. } | SessionPhase::Paused
+                    SessionPhase::VersionMismatch { .. }
+                        | SessionPhase::ReportSizeMismatch { .. }
+                        | SessionPhase::Paused
                 ) {
                     return actions;
                 }
@@ -831,7 +878,9 @@ impl Coordinator {
                             actions.push(session.send(Command::Query, now_ms));
                         }
                     }
-                    SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                    SessionPhase::VersionMismatch { .. }
+                    | SessionPhase::ReportSizeMismatch { .. }
+                    | SessionPhase::Paused => {}
                 }
             }
             Response::Trace(_) => {
@@ -845,11 +894,21 @@ impl Coordinator {
                 let failed_cmd = session.in_flight.take().map(|f| f.command);
                 match err.code {
                     ErrCode::BadHeaderOrVersion => {
-                        session.phase = SessionPhase::VersionMismatch {
-                            firmware_version: err.version,
-                        };
+                        if err.version == VERSION {
+                            session.phase = SessionPhase::ReportSizeMismatch {
+                                received: None,
+                                expected: REPORT_SIZE,
+                            };
+                        } else {
+                            session.phase = SessionPhase::VersionMismatch {
+                                firmware_version: err.version,
+                            };
+                        }
                         session.pending_sync = None;
                         session.pending_profile = None;
+                        session.pending_trace = None;
+                        session.trace_enabled = false;
+                        session.trace_renew_at_ms = None;
                         session.profile_fetch = None;
                         session.retry_at_ms = None;
                     }
@@ -896,7 +955,9 @@ impl Coordinator {
                                 }
                                 session.retry_at_ms = Some(now_ms.saturating_add(BUSY_RETRY_MS));
                             }
-                            SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                            SessionPhase::VersionMismatch { .. }
+                    | SessionPhase::ReportSizeMismatch { .. }
+                    | SessionPhase::Paused => {}
                         }
                     }
                     ErrCode::BadArg | ErrCode::BadCommand | ErrCode::Other(_) => {
@@ -998,7 +1059,9 @@ impl Coordinator {
                                 actions.push(action);
                             }
                         }
-                        SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                        SessionPhase::VersionMismatch { .. }
+                    | SessionPhase::ReportSizeMismatch { .. }
+                    | SessionPhase::Paused => {}
                     }
                 }
             }
@@ -1052,7 +1115,9 @@ impl Coordinator {
                     session.in_flight = None;
                     session.phase = SessionPhase::Paused;
                 }
-                SessionPhase::VersionMismatch { .. } | SessionPhase::Paused => {}
+                SessionPhase::VersionMismatch { .. }
+                | SessionPhase::ReportSizeMismatch { .. }
+                | SessionPhase::Paused => {}
             }
         }
         actions
@@ -1610,5 +1675,61 @@ mod tests {
                 }
             )]
         );
+    }
+
+    #[test]
+    fn truncated_v4_report_halts_retries_and_transitions_only_once() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "LiNEA40", "BLE"), 0);
+
+        // First truncated 8B v4 report transitions to ReportSizeMismatch and returns true.
+        assert!(coord.on_truncated_report(DeviceId(1), 8, REPORT_SIZE));
+        assert_eq!(
+            coord.status().sessions[0].phase,
+            SessionPhase::ReportSizeMismatch {
+                received: Some(8),
+                expected: REPORT_SIZE,
+            }
+        );
+
+        // Repeated truncated reports do not re-trigger the transition (prevents log spam).
+        assert!(!coord.on_truncated_report(DeviceId(1), 8, REPORT_SIZE));
+
+        // Halted: ticks, resyncs, pause/resume do not emit retries.
+        assert!(coord.tick(60_000).is_empty());
+        assert!(coord.on_ime_changed(snap(0), 60_100).is_empty());
+        assert!(coord.on_force_resync(snap(1), 60_200).is_empty());
+        assert!(coord.pause(60_300).is_empty());
+        assert!(coord.resume(60_400).is_empty());
+
+        // Detach + re-attach (after BLE re-pair) starts a fresh Probing session.
+        coord.on_device_detached(DeviceId(1));
+        let reattach = coord.on_device_attached(dev(2, "LiNEA40", "BLE"), 70_000);
+        assert_eq!(reattach, vec![Action::send(DeviceId(2), Command::Query)]);
+        let sync = coord.on_response(DeviceId(2), ack(0, Sender::Ble(0)), 70_020);
+        assert_eq!(sync, vec![Action::send(DeviceId(2), cmd_source(1, false))]);
+        assert_eq!(coord.status().sessions[0].phase, SessionPhase::Ready);
+    }
+
+    #[test]
+    fn v4_bad_header_err_maps_to_report_size_mismatch_not_version_mismatch() {
+        let mut coord = Coordinator::new(Some(snap(1)));
+        let _ = coord.on_device_attached(dev(1, "LiNEA40", "BLE"), 0);
+
+        let err = Response::Err(ErrResponse {
+            version: VERSION,
+            source_id: 0,
+            code: ErrCode::BadHeaderOrVersion,
+            sender: Sender::Ble(0),
+        });
+        assert!(coord.on_response(DeviceId(1), err, 10).is_empty());
+        assert_eq!(
+            coord.status().sessions[0].phase,
+            SessionPhase::ReportSizeMismatch {
+                received: None,
+                expected: REPORT_SIZE,
+            }
+        );
+        assert!(coord.tick(60_000).is_empty());
     }
 }
